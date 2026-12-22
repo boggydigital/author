@@ -1,87 +1,237 @@
+// Package author provides authentication and authorization for boggydigital
+// services on top of kevlar, a filesystem-backed key-value store.
+//
+// Data model: two stores. Users maps username -> {hash, role}; sessions maps
+// sha256(token) -> {username, created-utc, last-used-utc}. Separate stores
+// keep the key spaces collision-free (a hex-looking username can never
+// collide with a session key) and give each relation its own recovery domain.
+//
+// Security-relevant behaviors:
+//
+//   - Admin operations take no password: local access to the store is the
+//     trust boundary.
+//   - Unknown users burn a dummy bcrypt compare and get the same error as a
+//     wrong password, killing enumeration by status code and timing.
+//   - One session per login; tokens are stored hashed, never in plaintext.
+//   - Revocation is complete: CutUser cuts all of the user's sessions, and a
+//     session stops authenticating when its user is gone.
+//   - Authorization is role-based: each user carries exactly one role,
+//     assigned explicitly at CreateUser and moved with SetRole.
 package author
 
 import (
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
-	"net/http"
-	"os"
+	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
-	"github.com/boggydigital/redux"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/boggydigital/kevlar"
+)
+
+// Role identifies a standard authorization role, replacing the deprecated
+// Permission. Each user has exactly one role, assigned explicitly:
+// CreateUser takes the role, SetRole moves the user to a role.
+type Role string
+
+const (
+	RoleStandard Role = "standard"
+	RoleElevated Role = "elevated"
 )
 
 const (
-	defaultSessionDurationDays = 90
+	relUsersDir    = "users"
+	relSessionsDir = "sessions"
 
-	SessionNearExpirationHours = 24
+	defaultSessionDuration = 365 * 24 * time.Hour
+	defaultIdleTimeout     = 60 * 24 * time.Hour
+
+	// maxPasswordBytes is bcrypt's effective limit: it silently truncates
+	// beyond 72 bytes, so enforce instead.
+	maxPasswordBytes = 72
+
+	// maxUsernameLength and allowedUsernameChars mirror kevlar's key
+	// constraints so CreateUser can reject usernames that could never be
+	// stored.
+	maxUsernameLength    = 128
+	allowedUsernameChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
 
-type authenticator struct {
-	rdx             redux.Writeable
-	rolePermissions map[string][]Permission
+// dummyHash is compared against for unknown users so that timing and the
+// returned error match a real password mismatch. Its input is
+// random per process: the hash exists only to burn comparable bcrypt time,
+// and random bytes ensure the input can never be confused with, leaked as,
+// or deliberately matched by a real password.
+var dummyHash []byte
+
+func init() {
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		panic(err)
+	}
+	h, err := bcrypt.GenerateFromPassword(seed, bcrypt.DefaultCost)
+	if err != nil {
+		panic(err)
+	}
+	dummyHash = h
 }
 
-var ErrNoUsers = errors.New("no users found")
+type Authenticator struct {
+	userStore    *kevlar.Store
+	sessionStore *kevlar.Store
 
-func NewAuthenticator(dir string, rolePermissions map[string][]Permission) (Authenticator, error) {
+	sessionDuration time.Duration
+	idleTimeout     time.Duration // 0 disables idle expiry
 
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		if err = os.MkdirAll(dir, 0755); err != nil {
-			return nil, err
-		}
-	} else if err != nil {
-		return nil, err
-	}
+	// mtx makes read-modify-write sequences atomic in-process.
+	// kevlar itself is safe for concurrent use; this covers check-then-write.
+	mtx sync.Mutex
+}
 
-	rdx, err := redux.NewWriter(dir, AllProperties()...)
+// userData is the value stored per username. Role is the user's single
+// role, assigned explicitly and stored exactly as given.
+type userData struct {
+	Hash string `json:"hash"`
+	Role Role   `json:"role"`
+}
+
+// sessionData is the value stored per session (keyed by sha256 of the token).
+// LastUsedUtc supports the idle timeout; zero means unset
+// and falls back to CreatedUtc.
+type sessionData struct {
+	Username    string `json:"username"`
+	CreatedUtc  int64  `json:"created-utc"`
+	LastUsedUtc int64  `json:"last-used-utc,omitempty"`
+}
+
+// Option configures an authenticator at construction.
+type Option func(*Authenticator)
+
+// SessionDuration sets the absolute session lifetime (default 365 days).
+func SessionDuration(d time.Duration) Option {
+	return func(a *Authenticator) { a.sessionDuration = d }
+}
+
+// IdleTimeout expires sessions unused for longer than d (default 60 days).
+func IdleTimeout(d time.Duration) Option {
+	return func(a *Authenticator) { a.idleTimeout = d }
+}
+
+// New opens (creating if needed) the author stores under dir.
+//
+// Two audiences share one type, by documented convention rather than
+// interfaces: administrative operations (CreateUser, CutUser, SetRole)
+// belong to a trusted local context such as a CLI on the host, while
+// request-time operations (CreateSession, AuthenticateSession, the
+// SessionBouncer guards) run on every HTTP request.
+//
+// Concurrency and single-writer policy: kevlar is safe for
+// concurrent use within a process. Across processes it holds a non-blocking
+// flock per mutation, so a second writer fails fast with
+// kevlar.ErrStoreLocked instead of losing updates. Treat that error as "another
+// author instance is writing": retry with backoff or surface it to the caller.
+// Do not run the CLI and the server as separate writers to the same directory
+// without handling ErrStoreLocked.
+func New(dir string, opts ...Option) (*Authenticator, error) {
+
+	userStore, err := kevlar.New(filepath.Join(dir, relUsersDir), kevlar.JsonExt)
 	if err != nil {
 		return nil, err
 	}
+	sessionStore, err := kevlar.New(filepath.Join(dir, relSessionsDir), kevlar.JsonExt)
+	if err != nil {
+		userStore.Close()
+		return nil, err
+	}
 
-	a := &authenticator{
-		rdx:             rdx,
-		rolePermissions: rolePermissions,
+	a := &Authenticator{
+		userStore:       userStore,
+		sessionStore:    sessionStore,
+		sessionDuration: defaultSessionDuration,
+		idleTimeout:     defaultIdleTimeout,
+	}
+
+	for _, opt := range opts {
+		opt(a)
 	}
 
 	return a, nil
 }
 
-func (a *authenticator) MustHaveUsers() error {
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
+func (a *Authenticator) Close() error {
+	return errors.Join(a.userStore.Close(), a.sessionStore.Close())
+}
+
+func validateUsername(username string) error {
+
+	if len(username) == 0 || len(username) > maxUsernameLength {
+		return ErrInvalidUsername
+	}
+
+	for _, c := range username {
+		if !strings.ContainsRune(allowedUsernameChars, c) {
+			return ErrInvalidUsername
+		}
+	}
+
+	return nil
+}
+
+func validatePassword(password string) error {
+
+	if password == "" || len(password) > maxPasswordBytes {
+		return ErrInvalidPassword
+	}
+
+	return nil
+}
+
+func (a *Authenticator) MustHaveUsers() error {
+
+	keys, err := a.userStore.Keys()
 	if err != nil {
 		return err
 	}
 
-	for range a.rdx.Keys(UsernamePasswordProperty) {
+	for range keys {
 		return nil
 	}
 
 	return ErrNoUsers
 }
 
-func (a *authenticator) HasUser(username string) (bool, error) {
-
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
-	if err != nil {
-		return false, err
-	}
-
-	return a.rdx.HasKey(UsernamePasswordProperty, username), nil
+func (a *Authenticator) HasUser(username string) (bool, error) {
+	return a.userStore.Has(username)
 }
 
-func (a *authenticator) CreateUser(username, password string) error {
+// CreateUser stores the user with exactly the given role: no role is added
+// or implied. Changing a password is CutUser followed by CreateUser with the
+// new password and role.
+func (a *Authenticator) CreateUser(username, password string, role Role) error {
 
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
-	if err != nil {
+	if err := validateUsername(username); err != nil {
 		return err
 	}
 
-	if a.rdx.HasKey(UsernamePasswordProperty, username) {
+	if err := validatePassword(password); err != nil {
+		return err
+	}
+
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+
+	if exists, err := a.userStore.Has(username); err != nil {
+		return err
+	} else if exists {
 		return ErrUsernameExists
 	}
 
@@ -90,290 +240,305 @@ func (a *authenticator) CreateUser(username, password string) error {
 		return err
 	}
 
-	return a.rdx.AddValues(UsernamePasswordProperty, username, string(hashedPassword))
+	return a.putUser(username, &userData{
+		Hash: string(hashedPassword),
+		Role: role,
+	})
 }
 
-func (a *authenticator) UpdatePassword(username, currentPassword, newPassword string) error {
+// CutUser removes the user and cuts all of the user's sessions.
+func (a *Authenticator) CutUser(username string) error {
 
-	if err := a.AuthenticateUser(username, currentPassword); err != nil {
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+
+	// sessions first, then the user: crash-safe ordering
+	if err := a.CutUserSessions(username); err != nil {
 		return err
 	}
+	return a.userStore.Cut(username)
+}
 
-	if !a.rdx.HasKey(UsernamePasswordProperty, username) {
+// SetRole moves the user to the given role, replacing any previous role.
+func (a *Authenticator) SetRole(username string, role Role) error {
+
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+
+	ud, err := a.getUser(username)
+	if err != nil {
+		return err
+	} else if ud == nil {
 		return ErrUsernameNotFound
 	}
 
-	hashedNewPassword, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	ud.Role = role
+	return a.putUser(username, ud)
+}
+
+func (a *Authenticator) GetUserRole(username string) (Role, error) {
+
+	ud, err := a.getUser(username)
+	if err != nil {
+		return "", err
+	} else if ud == nil {
+		return "", ErrUsernameNotFound
+	}
+	return ud.Role, nil
+}
+
+func (a *Authenticator) Authenticate(username, password string) error {
+
+	ud, err := a.getUser(username)
 	if err != nil {
 		return err
 	}
 
-	return a.rdx.ReplaceValues(UsernamePasswordProperty, username, string(hashedNewPassword))
-}
-
-func (a *authenticator) CutUser(username, password string) error {
-
-	if err := a.AuthenticateUser(username, password); err != nil {
-		return err
-	}
-
-	if err := a.rdx.CutKeys(UsernamePasswordProperty, username); err != nil {
-		return err
-	}
-
-	if sessions, ok := a.rdx.GetAllValues(UsernameSessionProperty, username); ok && len(sessions) > 0 {
-		if err := a.rdx.CutKeys(SessionCreatedProperty, sessions...); err != nil {
+	if ud == nil {
+		// burn equivalent time and return the same error as a mismatch, so
+		// unknown users and wrong passwords are indistinguishable
+		if err := bcrypt.CompareHashAndPassword(dummyHash, []byte(password)); err != nil &&
+			!errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
 			return err
 		}
+		return ErrUsernamePasswordMismatch
 	}
 
-	if err := a.rdx.CutKeys(UsernameSessionProperty, username); err != nil {
-		return err
-	}
-
-	return a.rdx.CutKeys(UsernameRoleProperty, username)
-}
-
-func (a *authenticator) SetRole(username, password, role string) error {
-
-	if err := a.AuthenticateUser(username, password); err != nil {
-		return err
-	}
-
-	return a.rdx.ReplaceValues(UsernameRoleProperty, username, role)
-}
-
-func (a *authenticator) GetUserRoles() (map[string][]string, error) {
-
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
-	if err != nil {
-		return nil, err
-	}
-
-	userRoles := make(map[string][]string)
-
-	for username := range a.rdx.Keys(UsernameRoleProperty) {
-		if roles, ok := a.rdx.GetAllValues(UsernameRoleProperty, username); ok && len(roles) > 0 {
-			userRoles[username] = roles
+	if err = bcrypt.CompareHashAndPassword([]byte(ud.Hash), []byte(password)); err != nil {
+		if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+			return ErrUsernamePasswordMismatch
 		}
-	}
-
-	return userRoles, nil
-}
-
-func (a *authenticator) AuthenticateUser(username, password string) error {
-
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
-	if err != nil {
 		return err
 	}
-
-	if !a.rdx.HasKey(UsernamePasswordProperty, username) {
-		return ErrUsernameNotFound
-	}
-
-	if ph, ok := a.rdx.GetLastVal(UsernamePasswordProperty, username); ok {
-
-		if err = bcrypt.CompareHashAndPassword([]byte(ph), []byte(password)); err != nil {
-			if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
-				return ErrUsernamePasswordMismatch
-			} else {
-				return err
-			}
-		}
-
-	} else {
-		return ErrUsernamePasswordMissing
-	}
-
 	return nil
 }
 
-func (a *authenticator) CreateSession(username, password string) (string, error) {
+func (a *Authenticator) CreateSession(username, password string) (string, error) {
 
-	if err := a.AuthenticateUser(username, password); err != nil {
+	if err := a.Authenticate(username, password); err != nil {
 		return "", err
 	}
 
-	if existingSession, ok := a.rdx.GetLastVal(UsernameSessionProperty, username); ok && existingSession != "" {
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
 
-		sessionExpires, err := a.SessionExpires(existingSession)
-		if err != nil {
-			return "", err
-		}
-
-		if isUtcFuture(sessionExpires) {
-			if isSessionNearExpiration(sessionExpires) {
-				if err = a.CutSession(existingSession); err != nil {
-					return "", err
-				}
-			} else {
-				return existingSession, nil
-			}
-		} else {
-			if err = a.CutSession(existingSession); err != nil {
-				return "", err
-			}
-		}
-	}
-
+	// one session per login; a single Set is the whole write, so a crash
+	// cannot leave a half-written login that locks the user out
 	session := rand.Text()
-
-	if err := a.rdx.AddValues(UsernameSessionProperty, username, session); err != nil {
+	now := time.Now().UTC()
+	if err := a.putSession(session, &sessionData{
+		Username:    username,
+		CreatedUtc:  now.Unix(),
+		LastUsedUtc: now.Unix(),
+	}); err != nil {
 		return "", err
 	}
-
-	if err := a.rdx.ReplaceValues(SessionCreatedProperty, session, time.Now().UTC().Format(http.TimeFormat)); err != nil {
-		return "", err
-	}
-
 	return session, nil
 }
 
-func (a *authenticator) SessionExpires(session string) (time.Time, error) {
+func (a *Authenticator) SessionExpiresUtc(session string) (time.Time, error) {
 
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
+	sd, err := a.getSession(session)
 	if err != nil {
 		return time.Time{}, err
+	} else if sd == nil {
+		return time.Time{}, ErrSessionNotValid
 	}
-
-	if scs, ok := a.rdx.GetLastVal(SessionCreatedProperty, session); ok && scs != "" {
-
-		var sct time.Time
-		sct, err = http.ParseTime(scs)
-		if err != nil {
-			return time.Time{}, err
-		}
-
-		sessionExpires := sct.Add(defaultSessionDurationDays * time.Hour * 24)
-		return sessionExpires, nil
-
-	}
-
-	return time.Time{}, ErrSessionNotValid
+	return a.sessionExpiryUtc(sd), nil
 }
 
-func (a *authenticator) AuthenticateSession(session string) error {
+// sessionExpiryUtc is the effective expiry: absolute (created + duration),
+// capped by the idle timeout (last use + idleTimeout) when configured.
+func (a *Authenticator) sessionExpiryUtc(sd *sessionData) time.Time {
 
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
+	expires := time.Unix(sd.CreatedUtc, 0).UTC().Add(a.sessionDuration)
+	if a.idleTimeout > 0 {
+		lastUsed := sd.LastUsedUtc
+		if lastUsed == 0 {
+			lastUsed = sd.CreatedUtc
+		}
+		if idle := time.Unix(lastUsed, 0).UTC().Add(a.idleTimeout); idle.Before(expires) {
+			expires = idle
+		}
+	}
+	return expires
+}
+
+func (a *Authenticator) AuthenticateSession(session string) error {
+
+	sd, err := a.getSession(session)
 	if err != nil {
 		return err
+	} else if sd == nil {
+		return ErrSessionNotValid
 	}
 
-	sessionExpires, err := a.SessionExpires(session)
+	timeNowUtc := time.Now().UTC()
+
+	// the user must still exist
+	exists, err := a.userStore.Has(sd.Username)
 	if err != nil {
 		return err
+	} else if !exists {
+		if err = a.CutSession(session); err != nil {
+			return err
+		}
+		return ErrSessionNotValid
 	}
 
-	// that's the only successful condition, otherwise the session is not valid
-	if isUtcFuture(sessionExpires) {
-		return nil
-	} else {
+	if !timeNowUtc.Before(a.sessionExpiryUtc(sd)) {
 		if err = a.CutSession(session); err != nil {
 			return err
 		}
 		return ErrSessionExpired
 	}
-}
 
-func isUtcFuture(t time.Time) bool {
-	if time.Now().UTC().Before(t) {
-		return true
-	} else {
-		return false
+	// sliding last-used tracking: one small write per authenticated
+	// request. kevlar dedupes identical payloads, but timestamps differ, so
+	// the write is real — acceptable for the small stores kevlar targets.
+	sd.LastUsedUtc = timeNowUtc.Unix()
+	if err = a.putSession(session, sd); err != nil {
+		return err
 	}
+	return nil
 }
 
-func isSessionNearExpiration(t time.Time) bool {
-	return t.Sub(time.Now().UTC()) <= time.Hour*SessionNearExpirationHours
+func (a *Authenticator) CutSession(session string) error {
+	return a.sessionStore.Cut(sessionKey(session))
 }
 
-func (a *authenticator) CutSession(session string) error {
+func (a *Authenticator) CutUserSessions(username string) error {
 
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
+	keys, err := a.sessionStore.Keys()
 	if err != nil {
 		return err
 	}
-
-	query := map[string][]string{UsernameSessionProperty: {session}}
-
-	for username := range a.rdx.Match(query, redux.FullMatch) {
-		if err = a.rdx.CutValues(UsernameSessionProperty, username, session); err != nil {
+	for key := range keys {
+		rc, err := a.sessionStore.Get(key)
+		if errors.Is(err, kevlar.ErrKeyNotFound) {
+			continue
+		} else if err != nil {
 			return err
 		}
+		var sd sessionData
+		err = json.UnmarshalRead(rc, &sd)
+		rc.Close()
+		if err != nil {
+			return err
+		}
+		if sd.Username == username {
+			if err = a.sessionStore.Cut(key); err != nil {
+				return err
+			}
+		}
 	}
-
-	return a.rdx.CutKeys(SessionCreatedProperty, session)
+	return nil
 }
 
-func (a *authenticator) CutUserSessions(username string) error {
+// GetSessionRole returns the role of a validated session. Same validity
+// check as AuthenticateSession: unknown sessions return
+// ErrSessionNotValid, expired ones ErrSessionExpired.
+func (a *Authenticator) GetSessionRole(session string) (Role, error) {
 
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
+	if err := a.AuthenticateSession(session); err != nil {
+		return "", err
+	}
+
+	sd, err := a.getSession(session)
+	if err != nil {
+		return "", err
+	} else if sd == nil {
+		return "", ErrSessionNotValid
+	}
+
+	ud, err := a.getUser(sd.Username)
+	if err != nil {
+		return "", err
+	} else if ud == nil {
+		return "", ErrSessionNotValid
+	}
+
+	return ud.Role, nil
+}
+
+// MustHaveRoles returns ErrRoleNotSatisfied unless the session's role is one
+// of the given roles. It runs the same validity check as
+// AuthenticateSession: unknown sessions return ErrSessionNotValid, expired
+// ones ErrSessionExpired. With no roles given it only validates the session.
+func (a *Authenticator) MustHaveRoles(session string, roles ...Role) error {
+
+	if len(roles) == 0 {
+		return a.AuthenticateSession(session)
+	}
+
+	role, err := a.GetSessionRole(session)
 	if err != nil {
 		return err
 	}
-
-	if userSessions, ok := a.rdx.GetAllValues(UsernameSessionProperty, username); ok {
-		if err = a.rdx.CutKeys(SessionCreatedProperty, userSessions...); err != nil {
-			return err
-		}
+	if !slices.Contains(roles, role) {
+		return ErrRoleNotSatisfied
 	}
-
-	return a.rdx.CutKeys(UsernameSessionProperty, username)
+	return nil
 }
 
-func (a *authenticator) GetSessionPermissions(session string) ([]Permission, error) {
+// sessionKey derives the storage key for a session token: sha256 hex.
+// Tokens are ~130 bits from crypto/rand, so plain SHA-256 suffices; the
+// plaintext token never touches disk.
+func sessionKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
 
-	var err error
-	a.rdx, err = a.rdx.RefreshWriter()
-	if err != nil {
+// getUser reads the user record; returns nil, nil when the user does not exist.
+func (a *Authenticator) getUser(username string) (*userData, error) {
+
+	rc, err := a.userStore.Get(username)
+	if errors.Is(err, kevlar.ErrKeyNotFound) {
+		return nil, nil
+	} else if err != nil {
 		return nil, err
 	}
+	defer rc.Close()
 
-	query := map[string][]string{UsernameSessionProperty: {session}}
-
-	for username := range a.rdx.Match(query, redux.FullMatch) {
-
-		permissions := make([]Permission, 0)
-
-		if roles, ok := a.rdx.GetAllValues(UsernameRoleProperty, username); ok {
-
-			for _, role := range roles {
-				if perms, sure := a.rolePermissions[role]; sure {
-					permissions = append(permissions, perms...)
-				}
-			}
-
-		}
-
-		return permissions, nil
+	var ud userData
+	if err = json.UnmarshalRead(rc, &ud); err != nil {
+		return nil, fmt.Errorf("author: decoding user %q: %w", username, err)
 	}
-
-	return nil, nil
+	return &ud, nil
 }
 
-func (a *authenticator) MustHaveSessionPermissions(session string, requiredPermissions ...Permission) error {
+func (a *Authenticator) putUser(username string, ud *userData) error {
 
-	if len(requiredPermissions) == 0 {
-		return nil
-	}
-
-	sessionPermissions, err := a.GetSessionPermissions(session)
+	data, err := json.Marshal(ud)
 	if err != nil {
 		return err
 	}
+	return a.userStore.Set(username, bytes.NewReader(data))
+}
 
-	for _, pm := range requiredPermissions {
-		if !slices.Contains(sessionPermissions, pm) {
-			return ErrInsufficientPermissions
-		}
+// getSession reads the session record; returns nil, nil when the session does not exist.
+func (a *Authenticator) getSession(token string) (*sessionData, error) {
+
+	rc, err := a.sessionStore.Get(sessionKey(token))
+	if errors.Is(err, kevlar.ErrKeyNotFound) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
 	}
+	defer rc.Close()
 
-	return nil
+	var sd sessionData
+	if err = json.UnmarshalRead(rc, &sd); err != nil {
+		return nil, fmt.Errorf("author: decoding session: %w", err)
+	}
+	return &sd, nil
+}
+
+func (a *Authenticator) putSession(token string, sd *sessionData) error {
+
+	data, err := json.Marshal(sd)
+	if err != nil {
+		return err
+	}
+	return a.sessionStore.Set(sessionKey(token), bytes.NewReader(data))
 }

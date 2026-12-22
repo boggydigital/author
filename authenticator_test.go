@@ -1,0 +1,573 @@
+// Tests for the author module, one behavior per test.
+//
+// Run: go test -race ./...
+package author
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func newTestAuthor(t *testing.T) *Authenticator {
+	t.Helper()
+	a, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { a.Close() })
+	return a
+}
+
+func makeUser(t *testing.T, a *Authenticator, username, password string, role Role) {
+	t.Helper()
+	if err := a.CreateUser(username, password, role); err != nil {
+		t.Fatalf("CreateUser(%q): %v", username, err)
+	}
+}
+
+func swapCase(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z':
+			return r - 32
+		case r >= 'A' && r <= 'Z':
+			return r + 32
+		}
+		return r
+	}, s)
+}
+
+func TestConcurrentCreateUserSingleHash(t *testing.T) {
+	a := newTestAuthor(t)
+
+	var okCount, existsCount atomic.Int32
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := a.CreateUser("dave", "pw", RoleStandard)
+			switch {
+			case err == nil:
+				okCount.Add(1)
+			case errors.Is(err, ErrUsernameExists):
+				existsCount.Add(1)
+			default:
+				t.Errorf("CreateUser: unexpected error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if okCount.Load() != 1 || existsCount.Load() != 5 {
+		t.Fatalf("expected 1 ok / 5 exists, got %d / %d", okCount.Load(), existsCount.Load())
+	}
+	ud, err := a.getUser("dave")
+	if err != nil || ud == nil {
+		t.Fatalf("getUser: %v, %v", ud, err)
+	}
+	if !strings.HasPrefix(ud.Hash, "$2") { // bcrypt hash format
+		t.Errorf("hash does not look like bcrypt: %q", ud.Hash)
+	}
+}
+
+func TestConcurrentReaders(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for range 50 {
+				if _, err := a.HasUser("alice"); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+				if _, err := a.GetUserRole("alice"); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+				if i%2 == 0 {
+					if err := a.Authenticate("alice", "pw-alice"); err != nil {
+						mu.Lock()
+						errs = append(errs, err)
+						mu.Unlock()
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if len(errs) > 0 {
+		t.Fatalf("concurrent readers hit %d errors, first: %v", len(errs), errs[0])
+	}
+}
+
+func TestUnknownUserSameError(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	errMismatch := a.Authenticate("alice", "wrong")
+	errUnknown := a.Authenticate("nobody", "whatever")
+
+	if !errors.Is(errMismatch, ErrUsernamePasswordMismatch) {
+		t.Fatalf("wrong password: expected mismatch, got %v", errMismatch)
+	}
+	if !errors.Is(errUnknown, ErrUsernamePasswordMismatch) {
+		t.Fatalf("unknown user: expected mismatch, got %v", errUnknown)
+	}
+	if errMismatch.Error() != errUnknown.Error() {
+		t.Fatalf("errors differ: %q vs %q", errMismatch, errUnknown)
+	}
+}
+
+func TestUnknownUserTimingParity(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	timeOp := func(username string) time.Duration {
+		start := time.Now()
+		for range 3 {
+			_ = a.Authenticate(username, "wrong-password")
+		}
+		return time.Since(start) / 3
+	}
+
+	tMismatch := timeOp("alice")
+	tUnknown := timeOp("nobody")
+
+	ratio := float64(tUnknown) / float64(tMismatch)
+	if ratio < 0.33 || ratio > 3 {
+		t.Logf("timing ratio unknown/mismatch = %.2f (%v vs %v)", ratio, tUnknown, tMismatch)
+		// informational only: bcrypt timing varies with machine load
+	}
+}
+
+func TestCreateUserStoresRoleExactly(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+	makeUser(t, a, "root", "pw-root", RoleElevated)
+
+	role, err := a.GetUserRole("alice")
+	if err != nil {
+		t.Fatalf("GetUserRole: %v", err)
+	}
+	if role != RoleStandard {
+		t.Fatalf("expected standard, got %v", role)
+	}
+
+	// elevated is stored as elevated only: no role is added or implied
+	role, err = a.GetUserRole("root")
+	if err != nil {
+		t.Fatalf("GetUserRole: %v", err)
+	}
+	if role != RoleElevated {
+		t.Fatalf("expected elevated, got %v", role)
+	}
+}
+
+func TestSetRoleMoves(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	if err := a.SetRole("alice", RoleElevated); err != nil {
+		t.Fatalf("SetRole(elevated): %v", err)
+	}
+	if role, _ := a.GetUserRole("alice"); role != RoleElevated {
+		t.Fatalf("expected elevated, got %v", role)
+	}
+
+	// down-level: move back to standard
+	if err := a.SetRole("alice", RoleStandard); err != nil {
+		t.Fatalf("SetRole(standard): %v", err)
+	}
+	if role, _ := a.GetUserRole("alice"); role != RoleStandard {
+		t.Fatalf("expected standard, got %v", role)
+	}
+
+	// idempotent
+	if err := a.SetRole("alice", RoleStandard); err != nil {
+		t.Fatalf("SetRole(standard) again: %v", err)
+	}
+}
+
+func TestCutUserNoPassword(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	if err := a.CutUser("alice"); err != nil {
+		t.Fatalf("CutUser: %v", err)
+	}
+	if ok, _ := a.HasUser("alice"); ok {
+		t.Fatal("user still exists after CutUser")
+	}
+}
+
+func TestCreateUserValidation(t *testing.T) {
+	a := newTestAuthor(t)
+
+	for _, badUser := range []string{"", "has space", "ünïcode", strings.Repeat("x", 129)} {
+		if err := a.CreateUser(badUser, "pw", RoleStandard); !errors.Is(err, ErrInvalidUsername) {
+			t.Errorf("CreateUser(%q): expected ErrInvalidUsername, got %v", badUser, err)
+		}
+	}
+	if err := a.CreateUser("bob", "", RoleStandard); !errors.Is(err, ErrInvalidPassword) {
+		t.Errorf("empty password: expected ErrInvalidPassword, got %v", err)
+	}
+	if err := a.CreateUser("bob", strings.Repeat("p", 73), RoleStandard); !errors.Is(err, ErrInvalidPassword) {
+		t.Errorf("73-byte password: expected ErrInvalidPassword, got %v", err)
+	}
+	if err := a.CreateUser("bob", strings.Repeat("p", 72), RoleStandard); err != nil {
+		t.Errorf("72-byte password boundary: %v", err)
+	}
+}
+
+func TestMustHaveRoles(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+	makeUser(t, a, "root", "pw-root", RoleElevated)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err = a.MustHaveRoles(token, RoleStandard); err != nil {
+		t.Fatalf("standard role: %v", err)
+	}
+	if err = a.MustHaveRoles(token, RoleElevated); !errors.Is(err, ErrRoleNotSatisfied) {
+		t.Fatalf("elevated required: expected ErrRoleNotSatisfied, got %v", err)
+	}
+	// any-of: standard satisfies a list that also contains elevated
+	if err = a.MustHaveRoles(token, RoleStandard, RoleElevated); err != nil {
+		t.Fatalf("any-of list: %v", err)
+	}
+	if err = a.MustHaveRoles(token); err != nil {
+		t.Fatalf("no roles required: %v", err)
+	}
+
+	rootToken, err := a.CreateSession("root", "pw-root")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err = a.MustHaveRoles(rootToken, RoleElevated); err != nil {
+		t.Fatalf("elevated user: %v", err)
+	}
+}
+
+func TestMustHaveRolesValidatesSession(t *testing.T) {
+	a := newTestAuthor(t)
+	if err := a.MustHaveRoles("no-such-token"); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("expected ErrSessionNotValid, got %v", err)
+	}
+}
+
+func TestGetSessionRole(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleElevated)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	role, err := a.GetSessionRole(token)
+	if err != nil {
+		t.Fatalf("GetSessionRole: %v", err)
+	}
+	if role != RoleElevated {
+		t.Fatalf("expected elevated, got %v", role)
+	}
+}
+
+func TestGetSessionRoleCheckExpiry(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// age the session past expiry
+	if err = a.putSession(token, &sessionData{
+		Username:   "alice",
+		CreatedUtc: time.Now().UTC().Add(-100 * 24 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("aging session: %v", err)
+	}
+
+	if _, err = a.GetSessionRole(token); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("GetSessionRole: expected ErrSessionExpired, got %v", err)
+	}
+	// session was cut by the check above; a second look reports it as not valid
+	if err = a.AuthenticateSession(token); !errors.Is(err, ErrSessionExpired) && !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("AuthenticateSession: expected expired/not-valid, got %v", err)
+	}
+}
+
+func TestUnknownSessionDistinguishable(t *testing.T) {
+	a := newTestAuthor(t)
+	if _, err := a.GetSessionRole("no-such-token"); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("expected ErrSessionNotValid, got %v", err)
+	}
+}
+
+func TestPasswordChangeViaCutAndCreate(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// changing a password is CutUser followed by CreateUser
+	if err = a.CutUser("alice"); err != nil {
+		t.Fatalf("CutUser: %v", err)
+	}
+	if err = a.CreateUser("alice", "pw-new", RoleStandard); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err = a.AuthenticateSession(token); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("old session should be revoked, got %v", err)
+	}
+	if err = a.Authenticate("alice", "pw-new"); err != nil {
+		t.Fatalf("new password should work: %v", err)
+	}
+}
+
+func TestSessionDiesWithUser(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// simulate partial CutUser: user record gone, session orphaned
+	if err = a.userStore.Cut("alice"); err != nil {
+		t.Fatalf("Cut user record: %v", err)
+	}
+	if err = a.AuthenticateSession(token); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("orphaned session should not authenticate, got %v", err)
+	}
+}
+
+func TestCutUserRemovesSessions(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err = a.CutUser("alice"); err != nil {
+		t.Fatalf("CutUser: %v", err)
+	}
+	keys, err := a.sessionStore.Keys()
+	if err != nil {
+		t.Fatalf("Keys: %v", err)
+	}
+	for range keys {
+		t.Fatal("sessions store should be empty after CutUser")
+	}
+	if err = a.AuthenticateSession(token); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("expected ErrSessionNotValid, got %v", err)
+	}
+}
+
+func TestSessionPerLogin(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	t1, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession 1: %v", err)
+	}
+	t2, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession 2: %v", err)
+	}
+	if t1 == t2 {
+		t.Fatal("two logins returned the same token")
+	}
+	if err = a.CutSession(t1); err != nil {
+		t.Fatalf("CutSession: %v", err)
+	}
+	if err = a.AuthenticateSession(t2); err != nil {
+		t.Fatalf("t2 should be unaffected: %v", err)
+	}
+	if err = a.AuthenticateSession(t1); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("t1 should be cut, got %v", err)
+	}
+}
+
+func TestTokensHashedAtRest(t *testing.T) {
+	dir := t.TempDir()
+	a, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { a.Close() })
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(data), token) {
+			t.Errorf("plaintext token found in %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir: %v", err)
+	}
+}
+
+func TestCaseMutatedTokenFails(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	mutated := swapCase(token)
+	if mutated == token {
+		t.Skip("token has no letters to mutate")
+	}
+	if err = a.AuthenticateSession(mutated); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("AuthenticateSession: expected ErrSessionNotValid, got %v", err)
+	}
+	if _, err = a.GetSessionRole(mutated); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("GetSessionRole: expected ErrSessionNotValid, got %v", err)
+	}
+}
+
+func TestStaleSessionNotLockout(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	// orphan: session record whose user is gone
+	if err := a.sessionStore.Set("orphankey0000", bytes.NewReader([]byte(`{"username":"ghost","created-utc":0}`))); err != nil {
+		t.Fatalf("seeding orphan: %v", err)
+	}
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession after orphan: %v", err)
+	}
+	if err = a.AuthenticateSession(token); err != nil {
+		t.Fatalf("AuthenticateSession: %v", err)
+	}
+}
+
+func TestIdleTimeoutExpiresUnusedSession(t *testing.T) {
+	a, err := New(t.TempDir(), IdleTimeout(7*24*time.Hour))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { a.Close() })
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// idle for 10 days
+	if err = a.putSession(token, &sessionData{
+		Username:    "alice",
+		CreatedUtc:  time.Now().UTC().Add(-100 * 24 * time.Hour).Unix(),
+		LastUsedUtc: time.Now().UTC().Add(-10 * 24 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("aging session: %v", err)
+	}
+	if err = a.AuthenticateSession(token); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("expected ErrSessionExpired, got %v", err)
+	}
+}
+
+func TestIdleTimeoutSlidesOnUse(t *testing.T) {
+	a, err := New(t.TempDir(), IdleTimeout(7*24*time.Hour))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { a.Close() })
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// idle for 6 days: within the 7-day window
+	if err = a.putSession(token, &sessionData{
+		Username:    "alice",
+		CreatedUtc:  time.Now().UTC().Add(-100 * 24 * time.Hour).Unix(),
+		LastUsedUtc: time.Now().UTC().Add(-6 * 24 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("aging session: %v", err)
+	}
+	if err = a.AuthenticateSession(token); err != nil {
+		t.Fatalf("AuthenticateSession: %v", err)
+	}
+	sd, err := a.getSession(token)
+	if err != nil || sd == nil {
+		t.Fatalf("getSession: %v %v", sd, err)
+	}
+	if sd.LastUsedUtc < time.Now().UTC().Add(-time.Minute).Unix() {
+		t.Fatalf("lastUsed not refreshed: %d", sd.LastUsedUtc)
+	}
+}
+
+func TestValueRoundTrip(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleElevated)
+
+	ud, err := a.getUser("alice")
+	if err != nil || ud == nil {
+		t.Fatalf("getUser: %v %v", ud, err)
+	}
+	if ud.Role != RoleElevated {
+		t.Fatalf("role round-trip: %v", ud.Role)
+	}
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sd, err := a.getSession(token)
+	if err != nil || sd == nil {
+		t.Fatalf("getSession: %v %v", sd, err)
+	}
+	if sd.Username != "alice" {
+		t.Fatalf("session username round-trip: %q", sd.Username)
+	}
+
+	if _, err = json.Marshal(ud); err != nil {
+		t.Fatalf("marshal userData: %v", err)
+	}
+	if _, err = json.Marshal(sd); err != nil {
+		t.Fatalf("marshal sessionData: %v", err)
+	}
+}

@@ -1,315 +1,382 @@
 package author
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const applicationJsonContentType = "application/json"
+const (
+	applicationJsonContentType = "application/json"
+	CookieKeySession           = "Session"
+)
 
-const CookieKeySession = "Session"
+const (
+	UsernameParam = "username"
+	PasswordParam = "password"
+
+	// maxLoginBodyBytes caps the login body: the urlencoded form of the
+	// longest valid credentials. Usernames need no percent-encoding
+	// (restricted charset); passwords may expand to 3 bytes per byte.
+	maxLoginBodyBytes = len(UsernameParam+"=") + maxUsernameLength + len("&"+PasswordParam+"=") + 3*maxPasswordBytes
+)
+
+// crossOriginProtection guards browser POSTs against cross-site requests (CSRF).
+var crossOriginProtection = &http.CrossOriginProtection{}
 
 type SessionTokenExpires struct {
-	Token   string    `json:"token"`
-	Expires time.Time `json:"expires"`
+	Token      string    `json:"token"`
+	ExpiresUtc time.Time `json:"expires-utc"`
 }
 
 type SessionBouncer struct {
-	author          Authenticator
+	author          *Authenticator
 	loginPath       string
 	insecureCookies bool
+	loginLimiter    *loginLimiter // per-IP and per-username failed-login lockout
 }
 
-func NewSessionBouncer(dir string, rolePermissions map[string][]Permission, loginPath string, insecureCookies bool) (*SessionBouncer, error) {
+// NewSessionBouncer validates its arguments before touching the filesystem:
+// an invalid call must not leave store directories behind.
+func NewSessionBouncer(dir string, loginPath string, insecureCookies bool, opts ...Option) (*SessionBouncer, error) {
 
-	author, err := NewAuthenticator(dir, rolePermissions)
+	if loginPath == "" {
+		return nil, errors.New("author: login path is required")
+	}
+
+	author, err := New(dir, opts...)
 	if err != nil {
 		return nil, err
 	}
 
-	sb := &SessionBouncer{
+	return &SessionBouncer{
 		author:          author,
+		loginPath:       loginPath,
 		insecureCookies: insecureCookies,
-	}
-
-	switch loginPath {
-	case "":
-		return nil, errors.New("login path is required")
-	default:
-		sb.loginPath = loginPath
-	}
-
-	return sb, nil
+		loginLimiter:    newLoginLimiter(),
+	}, nil
 }
 
-func cookieSessionToken(r *http.Request) (string, error) {
-
-	if cookieHeader := r.Header.Get("Cookie"); cookieHeader != "" {
-
-		cookies, err := http.ParseCookie(cookieHeader)
-		if err != nil {
-			return "", err
-		}
-
-		for _, cookie := range cookies {
-
-			if cookie.Name != CookieKeySession {
-				continue
-			}
-
-			return cookie.Value, nil
-		}
-	}
-
-	return "", ErrSessionNotValid
-}
-
-func authorizationBearerToken(r *http.Request) (string, error) {
-
-	if abt := r.Header.Get("Authorization"); abt != "" && strings.HasPrefix(abt, "Bearer ") {
-		return strings.TrimPrefix(abt, "Bearer "), nil
-	}
-
-	return "", ErrSessionNotValid
-}
-
-func AuthSessionCookie(sb *SessionBouncer, next http.Handler, requiredPermissions ...Permission) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-
-		sessionToken, err := cookieSessionToken(r)
-		if errors.Is(err, ErrSessionNotValid) {
-			http.Redirect(w, r, sb.loginPath, http.StatusTemporaryRedirect)
-			return
-		} else if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-
-		if err = sb.authSessionToken(sessionToken, requiredPermissions...); errors.Is(err, ErrSessionExpired) || errors.Is(err, ErrSessionNotValid) {
-			http.Redirect(w, r, sb.loginPath, http.StatusTemporaryRedirect)
-			return
-		} else if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-
-		next.ServeHTTP(w, r)
-		return
-	})
-}
-
-func AuthSessionBearer(sb *SessionBouncer, next http.Handler, requiredPermissions ...Permission) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-
-		sessionToken, err := authorizationBearerToken(r)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
-			return
-		}
-
-		if err = sb.authSessionToken(sessionToken, requiredPermissions...); err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
-			return
-		}
-
-		next.ServeHTTP(w, r)
-		return
-	})
+func (sb *SessionBouncer) Close() error {
+	return sb.author.Close()
 }
 
 func (sb *SessionBouncer) MustHaveUsers() error {
 	return sb.author.MustHaveUsers()
 }
 
-func (sb *SessionBouncer) authSessionToken(sessionToken string, requiredPermissions ...Permission) error {
-	if err := sb.author.AuthenticateSession(sessionToken); err != nil {
-		return err
-	} else {
-		if err = sb.author.MustHaveSessionPermissions(sessionToken, requiredPermissions...); err != nil {
-			return err
-		}
+// tokenSource extracts a session token from a request.
+type tokenSource func(r *http.Request) (string, error)
+
+func cookieToken(r *http.Request) (string, error) {
+
+	cookies, err := r.Cookie(CookieKeySession)
+	if err != nil || cookies.Value == "" {
+		return "", ErrSessionNotValid
 	}
-	return nil
+	return cookies.Value, nil
 }
 
-func (sb *SessionBouncer) AuthBrowserUsernamePassword(w http.ResponseWriter, r *http.Request) {
+func bearerToken(r *http.Request) (string, error) {
+	if abt := r.Header.Get("Authorization"); strings.HasPrefix(abt, "Bearer ") {
+		if token := strings.TrimSpace(strings.TrimPrefix(abt, "Bearer ")); token != "" {
+			return token, nil
+		}
+	}
+	return "", ErrSessionNotValid
+}
 
-	if ste, err := sb.authUsernamePassword(r); errors.Is(err, ErrUsernamePasswordMissing) ||
-		errors.Is(err, ErrUsernamePasswordMismatch) {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	} else {
-		cookie := &http.Cookie{
-			Name:        CookieKeySession,
-			Value:       ste.Token,
-			Expires:     ste.Expires,
-			Secure:      !sb.insecureCookies,
-			HttpOnly:    true,
-			SameSite:    http.SameSiteStrictMode,
-			Partitioned: false,
+// loginRedirectResponse sends unauthenticated browser requests to the login
+// path.
+func (sb *SessionBouncer) loginRedirectResponse(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, sb.loginPath, http.StatusFound)
+}
+
+// unauthorizedResponse answers unauthenticated API requests with 401 +
+// WWW-Authenticate (RFC 6750).
+func (sb *SessionBouncer) unauthorizedResponse(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="author"`)
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+// AuthCookie guards next with cookie-based sessions. Unauthenticated requests
+// redirect to the login path. requireRoles restricts access to sessions whose
+// role is one of the listed roles: AuthCookie(next) accepts any valid
+// session, AuthCookie(next, RoleElevated) requires the elevated role.
+func (sb *SessionBouncer) AuthCookie(next http.Handler, requireRoles ...Role) http.Handler {
+	return sb.guard(cookieToken, sb.loginRedirectResponse, next, requireRoles)
+}
+
+// AuthBearer guards next with bearer-token sessions. Unauthenticated requests
+// get 401 + WWW-Authenticate (RFC 6750). requireRoles restricts access as in
+// AuthCookie.
+func (sb *SessionBouncer) AuthBearer(next http.Handler, requireRoles ...Role) http.Handler {
+	return sb.guard(bearerToken, sb.unauthorizedResponse, next, requireRoles)
+}
+
+// guard is the single request-time authorization path: extract the token,
+// run the role check, and answer failures. deny responds to unauthenticated
+// requests in the scheme's own idiom and is supplied by the caller, keeping
+// guard free of scheme-specific behavior; role and store failures are
+// scheme-agnostic.
+func (sb *SessionBouncer) guard(source tokenSource, deny func(http.ResponseWriter, *http.Request), next http.Handler, requireRoles []Role) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		sessionToken, err := source(r)
+		if err == nil {
+			err = sb.author.MustHaveRoles(sessionToken, requireRoles...)
 		}
 
-		http.SetCookie(w, cookie)
-		w.Header().Set("Location", "/")
+		switch {
+		case err == nil:
+			next.ServeHTTP(w, r)
 
-		w.WriteHeader(http.StatusSeeOther)
+		case errors.Is(err, ErrSessionNotValid), errors.Is(err, ErrSessionExpired):
+			deny(w, r)
 
+		case errors.Is(err, ErrRoleNotSatisfied):
+			slog.Debug("author: required role not granted",
+				"path", r.URL.Path,
+				"method", r.Method,
+			)
+			http.Error(w, "forbidden", http.StatusForbidden)
+
+		default:
+			// store or unexpected errors: generic body, real error logged
+			slog.Warn("author: authorization error",
+				"path", r.URL.Path,
+				"method", r.Method,
+				"err", err,
+			)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+		}
+	})
+}
+
+// PostUaUsernamePassword authenticates a browser (user-agent) login: POST
+// only, CSRF-checked, sets the session cookie and redirects.
+func (sb *SessionBouncer) PostUaUsernamePassword(w http.ResponseWriter, r *http.Request) {
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
+	}
+
+	if err := crossOriginProtection.Check(r); err != nil {
+		slog.Debug("author: cross-origin login rejected", "err", err)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	ste, err := sb.authUsernamePassword(r)
+
+	switch {
+	case err == nil:
+		http.SetCookie(w, &http.Cookie{
+			Name:     CookieKeySession,
+			Value:    ste.Token,
+			Expires:  ste.ExpiresUtc,
+			Path:     "/",
+			Secure:   !sb.insecureCookies,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+
+	case errors.Is(err, ErrTooManyAttempts):
+		slog.Info("author: login rate limited",
+			"remote", r.RemoteAddr,
+		)
+		w.Header().Set("Retry-After", strconv.Itoa(int(loginLockout.Seconds())))
+		http.Error(w, "too many attempts", http.StatusTooManyRequests)
+
+	case errors.Is(err, ErrUsernamePasswordMissing), errors.Is(err, ErrUsernamePasswordMismatch):
+		slog.Info("author: failed login",
+			"remote", r.RemoteAddr,
+		)
+		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+
+	default:
+		slog.Warn("author: login error", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 	}
 }
 
-func (sb *SessionBouncer) AuthApiUsernamePassword(w http.ResponseWriter, r *http.Request) {
+// PostApiUsernamePassword authenticates an API login: POST only, returns the
+// session token as JSON.
+func (sb *SessionBouncer) PostApiUsernamePassword(w http.ResponseWriter, r *http.Request) {
 
-	if ste, err := sb.authUsernamePassword(r); errors.Is(err, ErrUsernamePasswordMissing) ||
-		errors.Is(err, ErrUsernamePasswordMismatch) {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
-	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	} else {
+	}
+
+	ste, err := sb.authUsernamePassword(r)
+
+	switch {
+	case err == nil:
 		w.Header().Set("Content-Type", applicationJsonContentType)
-
-		if err = json.NewEncoder(w).Encode(ste); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		w.Header().Set("Cache-Control", "no-store")
+		if err = json.MarshalWrite(w, ste); err != nil {
+			slog.Warn("author: encoding session token", "err", err)
 		}
-		return
+
+	case errors.Is(err, ErrTooManyAttempts):
+		slog.Info("author: api login rate limited",
+			"remote", r.RemoteAddr,
+		)
+		w.Header().Set("Retry-After", strconv.Itoa(int(loginLockout.Seconds())))
+		http.Error(w, "too many attempts", http.StatusTooManyRequests)
+
+	case errors.Is(err, ErrUsernamePasswordMissing), errors.Is(err, ErrUsernamePasswordMismatch):
+		slog.Info("author: failed api login",
+			"remote", r.RemoteAddr,
+		)
+		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+
+	default:
+		slog.Warn("author: login error", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 	}
 }
 
-func (sb *SessionBouncer) AuthApiSession(w http.ResponseWriter, r *http.Request) {
-
-	if ste, err := sb.authSessionBearer(r); errors.Is(err, ErrSessionNotValid) ||
-		errors.Is(err, ErrSessionExpired) {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	} else {
-		w.Header().Set("Content-Type", applicationJsonContentType)
-
-		if err = json.NewEncoder(w).Encode(ste); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		return
-	}
-}
-
+// authUsernamePassword reads credentials from the POST form only: GET
+// logins would leak credentials into access logs, history and Referer.
 func (sb *SessionBouncer) authUsernamePassword(r *http.Request) (*SessionTokenExpires, error) {
+
+	r.Body = http.MaxBytesReader(nil, r.Body, int64(maxLoginBodyBytes))
+
 	if err := r.ParseForm(); err != nil {
 		return nil, err
 	}
 
-	if username := r.FormValue(UsernameParam); username != "" {
-		if password := r.FormValue(PasswordParam); password != "" {
-
-			if sessionToken, err := sb.author.CreateSession(username, password); err != nil {
-				return nil, err
-			} else {
-
-				var sessionExpires time.Time
-				sessionExpires, err = sb.author.SessionExpires(sessionToken)
-				if err != nil {
-					return nil, err
-				}
-
-				ste := &SessionTokenExpires{
-					Token:   sessionToken,
-					Expires: sessionExpires,
-				}
-
-				return ste, nil
-			}
-		}
+	username := r.PostFormValue(UsernameParam)
+	password := r.PostFormValue(PasswordParam)
+	if username == "" || password == "" {
+		return nil, ErrUsernamePasswordMissing
 	}
 
-	return nil, ErrUsernamePasswordMissing
-}
+	ip := clientRemoteAddr(r)
+	if err := sb.loginLimiter.check(ip, username); err != nil {
+		return nil, err
+	}
 
-func (sb *SessionBouncer) authSessionBearer(r *http.Request) (*SessionTokenExpires, error) {
+	sessionToken, err := sb.author.CreateSession(username, password)
+	if err != nil {
+		if errors.Is(err, ErrUsernamePasswordMismatch) {
+			sb.loginLimiter.recordFailure(ip, username)
+		}
+		return nil, err
+	}
+	sb.loginLimiter.recordSuccess(ip, username)
 
-	sessionToken, err := authorizationBearerToken(r)
+	sessionExpires, err := sb.author.SessionExpiresUtc(sessionToken)
 	if err != nil {
 		return nil, err
+	}
+
+	return &SessionTokenExpires{
+		Token:      sessionToken,
+		ExpiresUtc: sessionExpires,
+	}, nil
+}
+
+// AuthApiSession reports the bearer session's expiry: 200 + JSON when valid,
+// 401 + WWW-Authenticate otherwise.
+func (sb *SessionBouncer) AuthApiSession(w http.ResponseWriter, r *http.Request) {
+
+	sessionToken, err := bearerToken(r)
+
+	if err != nil {
+		sb.unauthorizedResponse(w, r)
+		return
 	}
 
 	if err = sb.author.AuthenticateSession(sessionToken); err != nil {
-		return nil, err
+		if errors.Is(err, ErrSessionNotValid) || errors.Is(err, ErrSessionExpired) {
+			sb.unauthorizedResponse(w, r)
+			return
+		}
+		slog.Warn("author: session error", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
 	}
 
-	sessionExpires, err := sb.author.SessionExpires(sessionToken)
+	sessionExpires, err := sb.author.SessionExpiresUtc(sessionToken)
 	if err != nil {
-		return nil, err
+		slog.Warn("author: session expiry error", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
 	}
 
-	ste := &SessionTokenExpires{
-		Token:   sessionToken,
-		Expires: sessionExpires,
+	w.Header().Set("Content-Type", applicationJsonContentType)
+	w.Header().Set("Cache-Control", "no-store")
+	if err = json.MarshalWrite(w, &SessionTokenExpires{
+		Token:      sessionToken,
+		ExpiresUtc: sessionExpires,
+	}); err != nil {
+		slog.Warn("author: encoding session token", "err", err)
 	}
-
-	return ste, nil
 }
 
+// DeauthCookieSession cuts the cookie session, clears the cookie and
+// redirects with 303 (a POST logout must not re-POST on redirect).
 func (sb *SessionBouncer) DeauthCookieSession(w http.ResponseWriter, r *http.Request) {
 
-	sessionToken, err := cookieSessionToken(r)
-	if errors.Is(err, ErrSessionExpired) || errors.Is(err, ErrSessionNotValid) {
-		// do nothing, session already invalid
-	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+	if sessionToken, err := cookieToken(r); err == nil {
+		if err = sb.author.CutSession(sessionToken); err != nil {
+			slog.Warn("author: cut session", "err", err)
+		}
 	}
 
-	if err = sb.author.CutSession(sessionToken); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
+	// clear the cookie: expired, same path/attributes as on set
+	http.SetCookie(w, &http.Cookie{
+		Name:     CookieKeySession,
+		Value:    "",
+		Expires:  time.Unix(0, 0).UTC(),
+		MaxAge:   -1,
+		Path:     "/",
+		Secure:   !sb.insecureCookies,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
 
-	http.Redirect(w, r, "/", http.StatusTemporaryRedirect)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// DeauthSessionBearer cuts the bearer session and answers 204: an API must
+// not get a redirect.
 func (sb *SessionBouncer) DeauthSessionBearer(w http.ResponseWriter, r *http.Request) {
 
-	sessionToken, err := authorizationBearerToken(r)
-	if errors.Is(err, ErrSessionExpired) || errors.Is(err, ErrSessionNotValid) {
-		// do nothing, session already invalid
-	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+	if sessionToken, err := bearerToken(r); err == nil {
+		if err = sb.author.CutSession(sessionToken); err != nil {
+			slog.Warn("author: cut session", "err", err)
+		}
 	}
 
-	if err = sb.author.CutSession(sessionToken); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	http.Redirect(w, r, "/", http.StatusTemporaryRedirect)
+	w.WriteHeader(http.StatusNoContent)
 }
 
-func (sb *SessionBouncer) GetCookiePermissions(r *http.Request) ([]Permission, error) {
+func (sb *SessionBouncer) GetCookieRole(r *http.Request) (Role, error) {
 
-	sessionToken, err := cookieSessionToken(r)
+	sessionToken, err := cookieToken(r)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
-	return sb.author.GetSessionPermissions(sessionToken)
+	return sb.author.GetSessionRole(sessionToken)
 }
 
-func (sb *SessionBouncer) GetBearerPermissions(r *http.Request) ([]Permission, error) {
-	sessionToken, err := authorizationBearerToken(r)
+func (sb *SessionBouncer) GetBearerRole(r *http.Request) (Role, error) {
+
+	sessionToken, err := bearerToken(r)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
-	return sb.author.GetSessionPermissions(sessionToken)
+	return sb.author.GetSessionRole(sessionToken)
 }
