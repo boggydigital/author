@@ -255,6 +255,29 @@ func TestCreateUserValidation(t *testing.T) {
 	}
 }
 
+func TestCaseCollision(t *testing.T) {
+
+	a := newTestAuthor(t)
+	makeUser(t, a, "Bob", "pw-bob", RoleStandard)
+
+	// a case-variant of an existing username must be rejected: on a
+	// case-insensitive filesystem it would overwrite the original's record
+	if err := a.CreateUser("bob", "pw-bob2", RoleElevated); !errors.Is(err, ErrUsernameExists) {
+		t.Fatalf("CreateUser case-variant = %v, want ErrUsernameExists", err)
+	}
+
+	// the original is untouched: same role, same password
+	role, err := a.GetUserRole("Bob")
+	if err != nil {
+		t.Fatalf("GetUserRole: %v", err)
+	} else if role != RoleStandard {
+		t.Errorf("Bob role = %q, want %q", role, RoleStandard)
+	}
+	if err := a.Authenticate("Bob", "pw-bob"); err != nil {
+		t.Errorf("Bob password broken: %v", err)
+	}
+}
+
 func TestMustHaveRoles(t *testing.T) {
 	a := newTestAuthor(t)
 	makeUser(t, a, "alice", "pw-alice", RoleStandard)

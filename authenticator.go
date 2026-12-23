@@ -234,10 +234,17 @@ func (a *Authenticator) CreateUser(username, password string, role Role) error {
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
 
-	if exists, err := a.userStore.Has(username); err != nil {
+	// kevlar's Has is case-sensitive, but the filesystem may not be: on a
+	// case-insensitive volume "bob" and "Bob" name the same value file, so
+	// reject any case-variant of an existing username
+	keys, err := a.userStore.Keys()
+	if err != nil {
 		return err
-	} else if exists {
-		return ErrUsernameExists
+	}
+	for key := range keys {
+		if strings.EqualFold(key, username) {
+			return ErrUsernameExists
+		}
 	}
 
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
