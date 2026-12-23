@@ -634,6 +634,53 @@ func TestIdleTimeoutExpiresUnusedSession(t *testing.T) {
 	}
 }
 
+func TestPerformMaintenance(t *testing.T) {
+
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	now := time.Now().UTC()
+
+	// an idle-expired session (last used well past the 60-day idle timeout)
+	// and a fresh one
+	expired := "expired-token"
+	if err := a.putSession(expired, &sessionData{
+		Username:    "alice",
+		CreatedUtc:  now.Add(-100 * 24 * time.Hour).Unix(),
+		LastUsedUtc: now.Add(-70 * 24 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("putSession expired: %v", err)
+	}
+
+	fresh := "fresh-token"
+	if err := a.putSession(fresh, &sessionData{
+		Username:    "alice",
+		CreatedUtc:  now.Unix(),
+		LastUsedUtc: now.Unix(),
+	}); err != nil {
+		t.Fatalf("putSession fresh: %v", err)
+	}
+
+	if err := a.PerformMaintenance(); err != nil {
+		t.Fatalf("PerformMaintenance: %v", err)
+	}
+
+	// the expired session is gone, the fresh one remains
+	sd, err := a.getSession(expired)
+	if err != nil {
+		t.Fatalf("getSession expired: %v", err)
+	} else if sd != nil {
+		t.Error("expired session still present after maintenance")
+	}
+
+	sd, err = a.getSession(fresh)
+	if err != nil {
+		t.Fatalf("getSession fresh: %v", err)
+	} else if sd == nil {
+		t.Error("fresh session removed by maintenance")
+	}
+}
+
 func TestLastUsedThrottle(t *testing.T) {
 
 	a := newTestAuthor(t)

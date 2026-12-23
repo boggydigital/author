@@ -521,33 +521,80 @@ func (a *Authenticator) CutUserSessions(username string) error {
 // hold a.mtx.
 func (a *Authenticator) cutUserSessions(username string) error {
 
-	keys, err := a.sessionStore.Keys()
+	count, err := a.cutSessionsIf(func(sd *sessionData) bool {
+		return sd.Username == username
+	})
 	if err != nil {
 		return err
 	}
+
+	slog.Debug("author: cut user sessions", "username", username, "count", count)
+	return nil
+}
+
+// cutSessionsIf cuts every session whose data satisfies pred and returns the
+// number removed; caller must hold a.mtx.
+func (a *Authenticator) cutSessionsIf(pred func(*sessionData) bool) (int, error) {
+
+	keys, err := a.sessionStore.Keys()
+	if err != nil {
+		return 0, err
+	}
+
 	var count int
 	for key := range keys {
 		rc, err := a.sessionStore.Get(key)
 		if errors.Is(err, kevlar.ErrKeyNotFound) {
 			continue
 		} else if err != nil {
-			return err
+			return count, err
 		}
 		var sd sessionData
 		err = json.UnmarshalRead(rc, &sd)
 		rc.Close()
 		if err != nil {
-			return err
+			return count, err
 		}
-		if sd.Username == username {
+		if pred(&sd) {
 			if err = a.sessionStore.Cut(key); err != nil {
-				return err
+				return count, err
 			}
 			count++
 		}
 	}
 
-	slog.Debug("author: cut user sessions", "username", username, "count", count)
+	return count, nil
+}
+
+// purgeExpired cuts every session past its effective expiry; caller must
+// hold a.mtx. It reclaims sessions abandoned before expiry that lazy
+// on-access checks never reach. Orphans excluded.
+func (a *Authenticator) purgeExpired() error {
+
+	now := time.Now().UTC()
+	count, err := a.cutSessionsIf(func(sd *sessionData) bool {
+		return !now.Before(a.sessionExpiryUtc(sd))
+	})
+	if err != nil {
+		return err
+	}
+
+	slog.Debug("author: purge expired sessions", "count", count)
+	return nil
+}
+
+// PerformMaintenance runs the store maintenance tasks. This is hygiene, not
+// correctness — expired sessions are already rejected at authentication — so
+// the consuming app schedules it freely. Each task logs its own result.
+func (a *Authenticator) PerformMaintenance() error {
+
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+
+	if err := a.purgeExpired(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
