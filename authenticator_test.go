@@ -136,6 +136,24 @@ func TestUnknownUserSameError(t *testing.T) {
 	}
 }
 
+func TestMalformedUsernameMismatch(t *testing.T) {
+
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	// a username kevlar rejects as a key can never be a stored account: it
+	// must surface as the same mismatch as a wrong password, so login 401s
+	// instead of 500ing and can't be probed for name validity
+	for _, username := range []string{
+		"inv@lid!",               // ErrKeyUnsafe
+		strings.Repeat("x", 129), // ErrKeyTooLong
+	} {
+		if err := a.Authenticate(username, "pw-alice"); !errors.Is(err, ErrUsernamePasswordMismatch) {
+			t.Errorf("Authenticate(%q) = %v, want mismatch", username, err)
+		}
+	}
+}
+
 func TestUnknownUserTimingParity(t *testing.T) {
 	a := newTestAuthor(t)
 	makeUser(t, a, "alice", "pw-alice", RoleStandard)

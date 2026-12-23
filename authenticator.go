@@ -311,6 +311,13 @@ func (a *Authenticator) Authenticate(username, password string) error {
 
 	ud, err := a.getUser(username)
 	if err != nil {
+		// a username kevlar rejects as a key can never be a stored account:
+		// return the same mismatch as a wrong password, so malformed input
+		// 401s like any bad credential instead of 500ing
+		if errors.Is(err, kevlar.ErrKeyUnsafe) || errors.Is(err, kevlar.ErrKeyTooLong) ||
+			errors.Is(err, kevlar.ErrKeyEmpty) || errors.Is(err, kevlar.ErrKeyReserved) {
+			return ErrUsernamePasswordMismatch
+		}
 		return err
 	}
 

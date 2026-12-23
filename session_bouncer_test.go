@@ -165,6 +165,23 @@ func TestLoginIgnoresQueryCredentials(t *testing.T) {
 	}
 }
 
+func TestLoginMalformedUsername401(t *testing.T) {
+
+	sb, _ := newTestBouncer(t)
+
+	// a username kevlar can't store used to surface its raw key error and
+	// 500; it must 401 as bad credentials like any other failed login
+	form := url.Values{UsernameParam: {"inv@lid!"}, PasswordParam: {"pw"}}
+	r := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	sb.PostUaUsernamePassword(w, r)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+}
+
 func TestBrowserLoginCookieAttributes(t *testing.T) {
 	sb, a := newTestBouncer(t)
 	makeUser(t, a, "alice", "pw-alice", RoleStandard)
