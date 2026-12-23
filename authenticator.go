@@ -56,6 +56,9 @@ const (
 	defaultSessionDuration = 365 * 24 * time.Hour
 	defaultIdleTimeout     = 60 * 24 * time.Hour
 
+	// lastUsedRefresh throttles the sliding last-used write-back.
+	lastUsedRefresh = 15 * time.Minute
+
 	// maxPasswordBytes is bcrypt's effective limit: it silently truncates
 	// beyond 72 bytes, so enforce instead.
 	maxPasswordBytes = 72
@@ -425,12 +428,18 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 		return ErrSessionExpired
 	}
 
-	// sliding last-used tracking: one small write per authenticated
-	// request. kevlar dedupes identical payloads, but timestamps differ, so
-	// the write is real — acceptable for the small stores kevlar targets.
+	// sliding last-used tracking, throttled to at most one write per
+	// lastUsedRefresh per session: the idle deadline shifts by at most the
+	// refresh interval, negligible against the default timeout.
+	if timeNowUtc.Unix()-sd.LastUsedUtc < int64(lastUsedRefresh.Seconds()) {
+		return nil
+	}
+
 	sd.LastUsedUtc = timeNowUtc.Unix()
+	// best-effort: authorization already succeeded — a bookkeeping write
+	// failure must not fail the request
 	if err = a.putSession(session, sd); err != nil {
-		return err
+		slog.Error("author: last-used refresh failed", "key", sessionKey(session), "err", err)
 	}
 	return nil
 }

@@ -395,13 +395,13 @@ func TestConcurrentLogoutRace(t *testing.T) {
 
 	token := "race-token"
 	for range 200 {
-		// seeded 2 min stale: the last-used write-back is what races with
+		// seeded 30 min stale: the last-used write-back is what races with
 		// CutSession — stale keeps the write guaranteed to fire
 		now := time.Now().UTC()
 		if err := a.putSession(token, &sessionData{
 			Username:    "alice",
-			CreatedUtc:  now.Add(-2 * time.Minute).Unix(),
-			LastUsedUtc: now.Add(-2 * time.Minute).Unix(),
+			CreatedUtc:  now.Add(-30 * time.Minute).Unix(),
+			LastUsedUtc: now.Add(-30 * time.Minute).Unix(),
 		}); err != nil {
 			t.Fatalf("putSession: %v", err)
 		}
@@ -552,6 +552,68 @@ func TestIdleTimeoutExpiresUnusedSession(t *testing.T) {
 	}
 	if err = a.AuthenticateSession(token); !errors.Is(err, ErrSessionExpired) {
 		t.Fatalf("expected ErrSessionExpired, got %v", err)
+	}
+}
+
+func TestLastUsedThrottle(t *testing.T) {
+
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token := "throttle-token"
+	now := time.Now().UTC()
+
+	// fresh last-used (5 min old, under the 15-minute refresh): auth must skip
+	// the write — the stored value stays
+	fresh := now.Add(-5 * time.Minute).Unix()
+	if err := a.putSession(token, &sessionData{
+		Username:    "alice",
+		CreatedUtc:  now.Unix(),
+		LastUsedUtc: fresh,
+	}); err != nil {
+		t.Fatalf("putSession: %v", err)
+	}
+
+	if err := a.AuthenticateSession(token); err != nil {
+		t.Fatalf("AuthenticateSession: %v", err)
+	}
+
+	sd, err := a.getSession(token)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	} else if sd == nil {
+		t.Fatal("getSession: session missing")
+	}
+	if sd.LastUsedUtc != fresh {
+		t.Errorf("LastUsedUtc = %d, want unchanged %d (write throttled)", sd.LastUsedUtc, fresh)
+	}
+
+	// stale last-used (30 min old, over the refresh): auth must write — the
+	// stored value moves to ~now
+	stale := now.Add(-30 * time.Minute).Unix()
+	if err := a.putSession(token, &sessionData{
+		Username:    "alice",
+		CreatedUtc:  now.Unix(),
+		LastUsedUtc: stale,
+	}); err != nil {
+		t.Fatalf("putSession: %v", err)
+	}
+
+	if err := a.AuthenticateSession(token); err != nil {
+		t.Fatalf("AuthenticateSession: %v", err)
+	}
+
+	sd, err = a.getSession(token)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	} else if sd == nil {
+		t.Fatal("getSession: session missing")
+	}
+	if sd.LastUsedUtc <= stale {
+		t.Errorf("LastUsedUtc = %d, want refreshed past %d", sd.LastUsedUtc, stale)
+	}
+	if sd.LastUsedUtc > time.Now().UTC().Unix() {
+		t.Errorf("LastUsedUtc = %d, want ~now", sd.LastUsedUtc)
 	}
 }
 
