@@ -149,8 +149,9 @@ func TestLoginLimiterSweep(t *testing.T) {
 	l.recordFailure("1.2.3.4")
 	l.recordFailure("5.6.7.8")
 
-	now = now.Add(loginFailureWindow + time.Second) // 1.2.3.4 has cooled off
-	l.recordFailure("5.6.7.8")                      // still active
+	// 1.2.3.4 has cooled off; 5.6.7.8 is still active
+	now = now.Add(loginFailureWindow + time.Second)
+	l.recordFailure("5.6.7.8")
 	l.recordFailure("9.9.9.9")
 
 	if _, ok := l.remoteAddrs["1.2.3.4"]; ok {
@@ -196,7 +197,7 @@ func TestClientRemoteAddr(t *testing.T) {
 }
 
 func TestBouncerOptions(t *testing.T) {
-	author, err := New(t.TempDir())
+	author, err := New(t.TempDir(), BcryptCost(4))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

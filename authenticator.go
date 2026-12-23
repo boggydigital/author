@@ -70,31 +70,18 @@ const (
 	allowedUsernameChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
 
-// dummyHash is compared against for unknown users so that timing and the
-// returned error match a real password mismatch. Its input is
-// random per process: the hash exists only to burn comparable bcrypt time,
-// and random bytes ensure the input can never be confused with, leaked as,
-// or deliberately matched by a real password.
-var dummyHash []byte
-
-func init() {
-	seed := make([]byte, 32)
-	if _, err := rand.Read(seed); err != nil {
-		panic(err)
-	}
-	h, err := bcrypt.GenerateFromPassword(seed, bcrypt.DefaultCost)
-	if err != nil {
-		panic(err)
-	}
-	dummyHash = h
-}
-
 type Authenticator struct {
 	userStore    *kevlar.Store
 	sessionStore *kevlar.Store
 
 	sessionDuration time.Duration
 	idleTimeout     time.Duration // 0 disables idle expiry
+	bcryptCost      int
+
+	// dummyHash burns comparable bcrypt time for unknown users so timing
+	// and errors match a real mismatch; its random input can never match
+	// a real password.
+	dummyHash []byte
 
 	// mtx makes read-modify-write sequences atomic in-process: kevlar is
 	// safe for concurrent use, but check-then-write is not. One mutex is
@@ -131,6 +118,12 @@ func IdleTimeout(d time.Duration) Option {
 	return func(a *Authenticator) { a.idleTimeout = d }
 }
 
+// BcryptCost sets the bcrypt cost for password hashes and the unknown-user
+// dummy hash (default bcrypt.DefaultCost). Tests lower it to run faster.
+func BcryptCost(cost int) Option {
+	return func(a *Authenticator) { a.bcryptCost = cost }
+}
+
 // New opens (creating if needed) the author stores under dir.
 //
 // Two audiences share one type, by documented convention rather than
@@ -162,27 +155,45 @@ func Repair(dir string, opts ...Option) (*Authenticator, error) {
 
 func openStores(dir string, open func(string, string) (*kevlar.Store, error), opts ...Option) (*Authenticator, error) {
 
+	a := &Authenticator{
+		sessionDuration: defaultSessionDuration,
+		idleTimeout:     defaultIdleTimeout,
+		bcryptCost:      bcrypt.DefaultCost,
+	}
+	for _, opt := range opts {
+		opt(a)
+	}
+
+	// validate before touching the filesystem: an invalid cost must not
+	// leave store directories behind
+	if a.bcryptCost < bcrypt.MinCost || a.bcryptCost > bcrypt.MaxCost {
+		return nil, fmt.Errorf("author: bcrypt cost %d outside allowed range [%d, %d]",
+			a.bcryptCost, bcrypt.MinCost, bcrypt.MaxCost)
+	}
+
 	userStore, err := open(filepath.Join(dir, relUsersDir), kevlar.JsonExt)
 	if err != nil {
 		return nil, err
 	}
 	sessionStore, err := open(filepath.Join(dir, relSessionsDir), kevlar.JsonExt)
 	if err != nil {
-		userStore.Close()
-		return nil, err
+		return nil, errors.Join(err, userStore.Close())
 	}
 
-	a := &Authenticator{
-		userStore:       userStore,
-		sessionStore:    sessionStore,
-		sessionDuration: defaultSessionDuration,
-		idleTimeout:     defaultIdleTimeout,
+	// the dummy hash is generated at the configured cost so unknown-user
+	// compares burn the same time as real ones
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		return nil, errors.Join(err, userStore.Close(), sessionStore.Close())
+	}
+	dummy, err := bcrypt.GenerateFromPassword(seed, a.bcryptCost)
+	if err != nil {
+		return nil, errors.Join(err, userStore.Close(), sessionStore.Close())
 	}
 
-	for _, opt := range opts {
-		opt(a)
-	}
-
+	a.userStore = userStore
+	a.sessionStore = sessionStore
+	a.dummyHash = dummy
 	return a, nil
 }
 
@@ -274,7 +285,7 @@ func (a *Authenticator) CreateUser(username, password string, role Role) error {
 		}
 	}
 
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), a.bcryptCost)
 	if err != nil {
 		return err
 	}
@@ -362,7 +373,7 @@ func (a *Authenticator) Authenticate(username, password string) error {
 	if ud == nil {
 		// burn equivalent time and return the same error as a mismatch, so
 		// unknown users and wrong passwords are indistinguishable
-		if err := bcrypt.CompareHashAndPassword(dummyHash, []byte(password)); err != nil &&
+		if err := bcrypt.CompareHashAndPassword(a.dummyHash, []byte(password)); err != nil &&
 			!errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
 			return err
 		}

@@ -11,7 +11,7 @@ import (
 func newTestBouncer(t *testing.T) (*SessionBouncer, *Authenticator) {
 	t.Helper()
 	dir := t.TempDir()
-	author, err := New(dir)
+	author, err := New(dir, BcryptCost(4))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

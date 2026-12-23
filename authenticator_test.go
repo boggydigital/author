@@ -18,7 +18,7 @@ import (
 
 func newTestAuthor(t *testing.T) *Authenticator {
 	t.Helper()
-	a, err := New(t.TempDir())
+	a, err := New(t.TempDir(), BcryptCost(4))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -261,7 +261,7 @@ func TestRepairReturnsWorkingAuthenticator(t *testing.T) {
 
 	// initialize the stores, then repair over them: Repair is the recovery
 	// path New points to when its log is corrupt
-	seed, err := New(dir)
+	seed, err := New(dir, BcryptCost(4))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -542,7 +542,7 @@ func TestSessionPerLogin(t *testing.T) {
 
 func TestTokensHashedAtRest(t *testing.T) {
 	dir := t.TempDir()
-	a, err := New(dir)
+	a, err := New(dir, BcryptCost(4))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -610,7 +610,7 @@ func TestStaleSessionNotLockout(t *testing.T) {
 }
 
 func TestIdleTimeoutExpiresUnusedSession(t *testing.T) {
-	a, err := New(t.TempDir(), IdleTimeout(7*24*time.Hour))
+	a, err := New(t.TempDir(), IdleTimeout(7*24*time.Hour), BcryptCost(4))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -744,7 +744,7 @@ func TestLastUsedThrottle(t *testing.T) {
 }
 
 func TestIdleTimeoutSlidesOnUse(t *testing.T) {
-	a, err := New(t.TempDir(), IdleTimeout(7*24*time.Hour))
+	a, err := New(t.TempDir(), IdleTimeout(7*24*time.Hour), BcryptCost(4))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -804,5 +804,19 @@ func TestValueRoundTrip(t *testing.T) {
 	}
 	if _, err = json.Marshal(sd); err != nil {
 		t.Fatalf("marshal sessionData: %v", err)
+	}
+}
+
+func TestNewRejectsBadBcryptCost(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "store")
+
+	if _, err := New(dir, BcryptCost(3)); err == nil {
+		t.Fatal("expected error for cost below bcrypt.MinCost")
+	}
+	if _, err := New(dir, BcryptCost(32)); err == nil {
+		t.Fatal("expected error for cost above bcrypt.MaxCost")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("store directories created despite invalid cost: %v", err)
 	}
 }
