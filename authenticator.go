@@ -93,8 +93,9 @@ type Authenticator struct {
 	sessionDuration time.Duration
 	idleTimeout     time.Duration // 0 disables idle expiry
 
-	// mtx makes read-modify-write sequences atomic in-process.
-	// kevlar itself is safe for concurrent use; this covers check-then-write.
+	// mtx makes read-modify-write sequences atomic in-process: kevlar is
+	// safe for concurrent use, but check-then-write is not. One mutex is
+	// fine at the scale kevlar targets.
 	mtx sync.Mutex
 }
 
@@ -259,7 +260,7 @@ func (a *Authenticator) CutUser(username string) error {
 	defer a.mtx.Unlock()
 
 	// sessions first, then the user: crash-safe ordering
-	if err := a.CutUserSessions(username); err != nil {
+	if err := a.cutUserSessions(username); err != nil {
 		return err
 	}
 	if err := a.userStore.Cut(username); err != nil {
@@ -382,7 +383,13 @@ func (a *Authenticator) sessionExpiryUtc(sd *sessionData) time.Time {
 	return expires
 }
 
+// AuthenticateSession validates a session and slides its last-used
+// timestamp. The whole read-check-write holds a.mtx so a concurrent logout
+// cut cannot be undone by the last-used write, which would resurrect it.
 func (a *Authenticator) AuthenticateSession(session string) error {
+
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
 
 	sd, err := a.getSession(session)
 	if err != nil {
@@ -399,7 +406,7 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 		return err
 	} else if !exists {
 		slog.Debug("author: session user gone", "key", sessionKey(session), "username", sd.Username)
-		if err = a.CutSession(session); err != nil {
+		if err = a.cutSession(session); err != nil {
 			return err
 		}
 		return ErrSessionNotValid
@@ -412,7 +419,7 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 			"username", sd.Username,
 			"expires", expires,
 		)
-		if err = a.CutSession(session); err != nil {
+		if err = a.cutSession(session); err != nil {
 			return err
 		}
 		return ErrSessionExpired
@@ -430,6 +437,15 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 
 func (a *Authenticator) CutSession(session string) error {
 
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+
+	return a.cutSession(session)
+}
+
+// cutSession cuts the session record; caller must hold a.mtx.
+func (a *Authenticator) cutSession(session string) error {
+
 	key := sessionKey(session)
 	if err := a.sessionStore.Cut(key); err != nil {
 		return err
@@ -440,6 +456,16 @@ func (a *Authenticator) CutSession(session string) error {
 }
 
 func (a *Authenticator) CutUserSessions(username string) error {
+
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+
+	return a.cutUserSessions(username)
+}
+
+// cutUserSessions cuts every session belonging to username; caller must
+// hold a.mtx.
+func (a *Authenticator) cutUserSessions(username string) error {
 
 	keys, err := a.sessionStore.Keys()
 	if err != nil {

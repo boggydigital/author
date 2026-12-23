@@ -388,6 +388,53 @@ func TestCutUserRemovesSessions(t *testing.T) {
 	}
 }
 
+func TestConcurrentLogoutRace(t *testing.T) {
+
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token := "race-token"
+	for range 200 {
+		// seeded 2 min stale: the last-used write-back is what races with
+		// CutSession — stale keeps the write guaranteed to fire
+		now := time.Now().UTC()
+		if err := a.putSession(token, &sessionData{
+			Username:    "alice",
+			CreatedUtc:  now.Add(-2 * time.Minute).Unix(),
+			LastUsedUtc: now.Add(-2 * time.Minute).Unix(),
+		}); err != nil {
+			t.Fatalf("putSession: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var authErr, cutErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			authErr = a.AuthenticateSession(token)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			cutErr = a.CutSession(token)
+		}()
+		close(start)
+		wg.Wait()
+
+		if cutErr != nil {
+			t.Fatalf("CutSession: %v", cutErr)
+		}
+		if authErr != nil && !errors.Is(authErr, ErrSessionNotValid) {
+			t.Fatalf("AuthenticateSession = %v, want nil or ErrSessionNotValid", authErr)
+		}
+		if err := a.AuthenticateSession(token); !errors.Is(err, ErrSessionNotValid) {
+			t.Fatalf("session survived logout: %v", err)
+		}
+	}
+}
+
 func TestSessionPerLogin(t *testing.T) {
 	a := newTestAuthor(t)
 	makeUser(t, a, "alice", "pw-alice", RoleStandard)
