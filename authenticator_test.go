@@ -255,6 +255,31 @@ func TestCreateUserValidation(t *testing.T) {
 	}
 }
 
+func TestRepairReturnsWorkingAuthenticator(t *testing.T) {
+
+	dir := t.TempDir()
+
+	// initialize the stores, then repair over them: Repair is the recovery
+	// path New points to when its log is corrupt
+	seed, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	makeUser(t, seed, "alice", "pw-alice", RoleStandard)
+	seed.Close()
+
+	a, err := Repair(dir)
+	if err != nil {
+		t.Fatalf("Repair: %v", err)
+	}
+	t.Cleanup(func() { a.Close() })
+
+	// the repaired authenticator works and kept the data
+	if err := a.Authenticate("alice", "pw-alice"); err != nil {
+		t.Errorf("Authenticate after Repair: %v", err)
+	}
+}
+
 func TestRoleValidation(t *testing.T) {
 
 	a := newTestAuthor(t)

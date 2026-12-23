@@ -146,13 +146,27 @@ func IdleTimeout(d time.Duration) Option {
 // author instance is writing": retry with backoff or surface it to the caller.
 // Do not run the CLI and the server as separate writers to the same directory
 // without handling ErrStoreLocked.
+//
+// A corrupt log makes New fail with kevlar.ErrRepairRequired; call Repair to
+// recover the stores.
 func New(dir string, opts ...Option) (*Authenticator, error) {
+	return openStores(dir, kevlar.New, opts...)
+}
 
-	userStore, err := kevlar.New(filepath.Join(dir, relUsersDir), kevlar.JsonExt)
+// Repair reopens the author stores after New has failed with
+// kevlar.ErrRepairRequired, recovering them from kevlar's log. It mirrors New
+// and applies the same options.
+func Repair(dir string, opts ...Option) (*Authenticator, error) {
+	return openStores(dir, kevlar.Repair, opts...)
+}
+
+func openStores(dir string, open func(string, string) (*kevlar.Store, error), opts ...Option) (*Authenticator, error) {
+
+	userStore, err := open(filepath.Join(dir, relUsersDir), kevlar.JsonExt)
 	if err != nil {
 		return nil, err
 	}
-	sessionStore, err := kevlar.New(filepath.Join(dir, relSessionsDir), kevlar.JsonExt)
+	sessionStore, err := open(filepath.Join(dir, relSessionsDir), kevlar.JsonExt)
 	if err != nil {
 		userStore.Close()
 		return nil, err
