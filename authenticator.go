@@ -27,6 +27,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -240,10 +241,15 @@ func (a *Authenticator) CreateUser(username, password string, role Role) error {
 		return err
 	}
 
-	return a.putUser(username, &userData{
+	if err := a.putUser(username, &userData{
 		Hash: string(hashedPassword),
 		Role: role,
-	})
+	}); err != nil {
+		return err
+	}
+
+	slog.Debug("author: create user", "username", username, "role", role)
+	return nil
 }
 
 // CutUser removes the user and cuts all of the user's sessions.
@@ -256,7 +262,12 @@ func (a *Authenticator) CutUser(username string) error {
 	if err := a.CutUserSessions(username); err != nil {
 		return err
 	}
-	return a.userStore.Cut(username)
+	if err := a.userStore.Cut(username); err != nil {
+		return err
+	}
+
+	slog.Debug("author: cut user", "username", username)
+	return nil
 }
 
 // SetRole moves the user to the given role, replacing any previous role.
@@ -273,7 +284,12 @@ func (a *Authenticator) SetRole(username string, role Role) error {
 	}
 
 	ud.Role = role
-	return a.putUser(username, ud)
+	if err := a.putUser(username, ud); err != nil {
+		return err
+	}
+
+	slog.Debug("author: set role", "username", username, "role", role)
+	return nil
 }
 
 func (a *Authenticator) GetUserRole(username string) (Role, error) {
@@ -333,6 +349,8 @@ func (a *Authenticator) CreateSession(username, password string) (string, error)
 	}); err != nil {
 		return "", err
 	}
+
+	slog.Debug("author: create session", "username", username, "key", sessionKey(session))
 	return session, nil
 }
 
@@ -380,13 +398,20 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 	if err != nil {
 		return err
 	} else if !exists {
+		slog.Debug("author: session user gone", "key", sessionKey(session), "username", sd.Username)
 		if err = a.CutSession(session); err != nil {
 			return err
 		}
 		return ErrSessionNotValid
 	}
 
-	if !timeNowUtc.Before(a.sessionExpiryUtc(sd)) {
+	expires := a.sessionExpiryUtc(sd)
+	if !timeNowUtc.Before(expires) {
+		slog.Debug("author: session expired",
+			"key", sessionKey(session),
+			"username", sd.Username,
+			"expires", expires,
+		)
 		if err = a.CutSession(session); err != nil {
 			return err
 		}
@@ -404,7 +429,14 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 }
 
 func (a *Authenticator) CutSession(session string) error {
-	return a.sessionStore.Cut(sessionKey(session))
+
+	key := sessionKey(session)
+	if err := a.sessionStore.Cut(key); err != nil {
+		return err
+	}
+
+	slog.Debug("author: cut session", "key", key)
+	return nil
 }
 
 func (a *Authenticator) CutUserSessions(username string) error {
@@ -413,6 +445,7 @@ func (a *Authenticator) CutUserSessions(username string) error {
 	if err != nil {
 		return err
 	}
+	var count int
 	for key := range keys {
 		rc, err := a.sessionStore.Get(key)
 		if errors.Is(err, kevlar.ErrKeyNotFound) {
@@ -430,8 +463,11 @@ func (a *Authenticator) CutUserSessions(username string) error {
 			if err = a.sessionStore.Cut(key); err != nil {
 				return err
 			}
+			count++
 		}
 	}
+
+	slog.Debug("author: cut user sessions", "username", username, "count", count)
 	return nil
 }
 

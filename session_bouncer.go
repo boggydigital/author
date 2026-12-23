@@ -90,6 +90,21 @@ func bearerToken(r *http.Request) (string, error) {
 	return "", ErrSessionNotValid
 }
 
+// sessionCookie builds the session cookie with the shared attributes: path,
+// Secure, HttpOnly and SameSite. Value and expiry are the caller's; the
+// returned cookie is adjustable for call-site variations.
+func (sb *SessionBouncer) sessionCookie(value string, expires time.Time) *http.Cookie {
+	return &http.Cookie{
+		Name:     CookieKeySession,
+		Value:    value,
+		Expires:  expires,
+		Path:     "/",
+		Secure:   !sb.insecureCookies,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}
+}
+
 // loginRedirectResponse sends unauthenticated browser requests to the login
 // path.
 func (sb *SessionBouncer) loginRedirectResponse(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +162,7 @@ func (sb *SessionBouncer) guard(source tokenSource, deny func(http.ResponseWrite
 
 		default:
 			// store or unexpected errors: generic body, real error logged
-			slog.Warn("author: authorization error",
+			slog.Debug("author: authorization error",
 				"path", r.URL.Path,
 				"method", r.Method,
 				"err", err,
@@ -176,32 +191,24 @@ func (sb *SessionBouncer) PostUaUsernamePassword(w http.ResponseWriter, r *http.
 
 	switch {
 	case err == nil:
-		http.SetCookie(w, &http.Cookie{
-			Name:     CookieKeySession,
-			Value:    ste.Token,
-			Expires:  ste.ExpiresUtc,
-			Path:     "/",
-			Secure:   !sb.insecureCookies,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-		})
+		http.SetCookie(w, sb.sessionCookie(ste.Token, ste.ExpiresUtc))
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 
 	case errors.Is(err, ErrTooManyAttempts):
-		slog.Info("author: login rate limited",
+		slog.Debug("author: login rate limited",
 			"remote", r.RemoteAddr,
 		)
 		w.Header().Set("Retry-After", strconv.Itoa(int(loginLockout.Seconds())))
 		http.Error(w, "too many attempts", http.StatusTooManyRequests)
 
 	case errors.Is(err, ErrUsernamePasswordMissing), errors.Is(err, ErrUsernamePasswordMismatch):
-		slog.Info("author: failed login",
+		slog.Debug("author: failed login",
 			"remote", r.RemoteAddr,
 		)
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 
 	default:
-		slog.Warn("author: login error", "err", err)
+		slog.Debug("author: login error", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 	}
 }
@@ -222,24 +229,24 @@ func (sb *SessionBouncer) PostApiUsernamePassword(w http.ResponseWriter, r *http
 		w.Header().Set("Content-Type", applicationJsonContentType)
 		w.Header().Set("Cache-Control", "no-store")
 		if err = json.MarshalWrite(w, ste); err != nil {
-			slog.Warn("author: encoding session token", "err", err)
+			slog.Debug("author: encoding session token", "err", err)
 		}
 
 	case errors.Is(err, ErrTooManyAttempts):
-		slog.Info("author: api login rate limited",
+		slog.Debug("author: api login rate limited",
 			"remote", r.RemoteAddr,
 		)
 		w.Header().Set("Retry-After", strconv.Itoa(int(loginLockout.Seconds())))
 		http.Error(w, "too many attempts", http.StatusTooManyRequests)
 
 	case errors.Is(err, ErrUsernamePasswordMissing), errors.Is(err, ErrUsernamePasswordMismatch):
-		slog.Info("author: failed api login",
+		slog.Debug("author: failed api login",
 			"remote", r.RemoteAddr,
 		)
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 
 	default:
-		slog.Warn("author: login error", "err", err)
+		slog.Debug("author: login error", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 	}
 }
@@ -301,14 +308,14 @@ func (sb *SessionBouncer) AuthApiSession(w http.ResponseWriter, r *http.Request)
 			sb.unauthorizedResponse(w, r)
 			return
 		}
-		slog.Warn("author: session error", "err", err)
+		slog.Debug("author: session error", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	sessionExpires, err := sb.author.SessionExpiresUtc(sessionToken)
 	if err != nil {
-		slog.Warn("author: session expiry error", "err", err)
+		slog.Debug("author: session expiry error", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -319,7 +326,7 @@ func (sb *SessionBouncer) AuthApiSession(w http.ResponseWriter, r *http.Request)
 		Token:      sessionToken,
 		ExpiresUtc: sessionExpires,
 	}); err != nil {
-		slog.Warn("author: encoding session token", "err", err)
+		slog.Debug("author: encoding session token", "err", err)
 	}
 }
 
@@ -329,21 +336,15 @@ func (sb *SessionBouncer) DeauthCookieSession(w http.ResponseWriter, r *http.Req
 
 	if sessionToken, err := cookieToken(r); err == nil {
 		if err = sb.author.CutSession(sessionToken); err != nil {
-			slog.Warn("author: cut session", "err", err)
+			slog.Debug("author: cut session failed", "err", err)
 		}
 	}
 
 	// clear the cookie: expired, same path/attributes as on set
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieKeySession,
-		Value:    "",
-		Expires:  time.Unix(0, 0).UTC(),
-		MaxAge:   -1,
-		Path:     "/",
-		Secure:   !sb.insecureCookies,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
+	cookie := sb.sessionCookie("", time.Unix(0, 0).UTC())
+	cookie.MaxAge = -1
+
+	http.SetCookie(w, cookie)
 
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
@@ -354,7 +355,7 @@ func (sb *SessionBouncer) DeauthSessionBearer(w http.ResponseWriter, r *http.Req
 
 	if sessionToken, err := bearerToken(r); err == nil {
 		if err = sb.author.CutSession(sessionToken); err != nil {
-			slog.Warn("author: cut session", "err", err)
+			slog.Debug("author: cut session failed", "err", err)
 		}
 	}
 
