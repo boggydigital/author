@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func postLogin(t *testing.T, sb *SessionBouncer, remoteAddr, username, password string) *httptest.ResponseRecorder {
@@ -35,8 +36,9 @@ func TestLoginRateLimitPerIP(t *testing.T) {
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429 after %d failures", w.Code, loginMaxIpFailures)
 	}
-	if got := w.Header().Get("Retry-After"); got == "" {
-		t.Error("missing Retry-After on 429")
+	want := fmt.Sprintf("%d", int(loginLockout.Seconds()))
+	if got := w.Header().Get("Retry-After"); got != want {
+		t.Errorf("Retry-After = %q, want %q", got, want)
 	}
 }
 
@@ -66,55 +68,165 @@ func TestLoginRateLimitIPsIndependent(t *testing.T) {
 	for range loginMaxIpFailures {
 		postLogin(t, sb, "192.0.2.3:1234", "alice", "wrong")
 	}
-	// a different IP is unaffected (username side stays under its threshold)
+	// a different IP is unaffected
 	if w := postLogin(t, sb, "192.0.2.4:1234", "alice", "pw-alice"); w.Code != http.StatusOK {
 		t.Fatalf("other IP blocked: status = %d, want 200", w.Code)
 	}
 }
 
-func TestLoginRateLimitPerUsername(t *testing.T) {
+func TestLoginNoUsernameLockout(t *testing.T) {
 	sb, a := newTestBouncer(t)
 	makeUser(t, a, "alice", "pw-alice", RoleStandard)
 
-	for i := range loginMaxUserFailures {
+	// failures for one username across rotating IPs must not lock the
+	// username (an account-DoS vector): only each IP locks itself
+	for i := range 30 {
 		remote := fmt.Sprintf("198.51.100.%d:1234", i%9+1)
-		w := postLogin(t, sb, remote, "alice", "wrong")
-		if w.Code != http.StatusUnauthorized && w.Code != http.StatusTooManyRequests {
-			t.Fatalf("failure %d: status = %d, want 401 or 429", i+1, w.Code)
-		}
+		postLogin(t, sb, remote, "alice", "wrong")
 	}
-	// username is locked: even a fresh IP with the correct password is blocked
-	if w := postLogin(t, sb, "203.0.113.9:1234", "alice", "pw-alice"); w.Code != http.StatusTooManyRequests {
-		t.Fatalf("status = %d, want 429 for locked username", w.Code)
-	}
-	// another user is unaffected
-	makeUser(t, a, "bob", "pw-bob", RoleStandard)
-	if w := postLogin(t, sb, "203.0.113.9:1234", "bob", "pw-bob"); w.Code != http.StatusOK {
-		t.Fatalf("other user blocked: status = %d, want 200", w.Code)
+	// alice still logs in from a fresh IP with the correct password
+	if w := postLogin(t, sb, "203.0.113.9:1234", "alice", "pw-alice"); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (username must not lock out)", w.Code)
 	}
 }
 
 func TestLoginLimiterUnit(t *testing.T) {
 	l := newLoginLimiter()
 
-	if err := l.check("1.2.3.4", "alice"); err != nil {
+	if err := l.check("1.2.3.4"); err != nil {
 		t.Fatalf("fresh check: %v", err)
 	}
 	for range loginMaxIpFailures - 1 {
-		l.recordFailure("1.2.3.4", "alice")
+		l.recordFailure("1.2.3.4")
 	}
-	if err := l.check("1.2.3.4", "alice"); err != nil {
+	if err := l.check("1.2.3.4"); err != nil {
 		t.Fatalf("below threshold: %v", err)
 	}
-	l.recordFailure("1.2.3.4", "alice") // threshold reached
-	if err := l.check("1.2.3.4", "alice"); err == nil {
+	l.recordFailure("1.2.3.4") // threshold reached
+	if err := l.check("1.2.3.4"); err == nil {
 		t.Fatal("expected lockout after threshold")
 	}
-	if err := l.check("5.6.7.8", "alice"); err != nil {
+	if err := l.check("5.6.7.8"); err != nil {
 		t.Fatalf("other IP should be unaffected: %v", err)
 	}
-	l.recordSuccess("1.2.3.4", "alice")
-	if err := l.check("1.2.3.4", "alice"); err != nil {
+	l.recordSuccess("1.2.3.4")
+	if err := l.check("1.2.3.4"); err != nil {
 		t.Fatalf("success should clear lockout: %v", err)
+	}
+}
+
+func TestLoginLimiterLockoutExpiry(t *testing.T) {
+	now := time.Now()
+	l := newLoginLimiter()
+	l.now = func() time.Time { return now }
+
+	for range loginMaxIpFailures {
+		l.recordFailure("1.2.3.4")
+	}
+	if err := l.check("1.2.3.4"); err == nil {
+		t.Fatal("expected lockout at threshold")
+	}
+	if got := l.retryAfter("1.2.3.4"); got != loginLockout {
+		t.Fatalf("retryAfter right after lock = %v, want %v", got, loginLockout)
+	}
+
+	now = now.Add(loginLockout - time.Minute)
+	if got := l.retryAfter("1.2.3.4"); got != time.Minute {
+		t.Fatalf("retryAfter midway = %v, want %v", got, time.Minute)
+	}
+
+	now = now.Add(time.Minute) // lockout ends exactly loginLockout after the breach
+	if err := l.check("1.2.3.4"); err != nil {
+		t.Fatalf("lockout should expire: %v", err)
+	}
+}
+
+func TestLoginLimiterSweep(t *testing.T) {
+	now := time.Now()
+	l := newLoginLimiter()
+	l.now = func() time.Time { return now }
+
+	l.recordFailure("1.2.3.4")
+	l.recordFailure("5.6.7.8")
+
+	now = now.Add(loginFailureWindow + time.Second) // 1.2.3.4 has cooled off
+	l.recordFailure("5.6.7.8")                      // still active
+	l.recordFailure("9.9.9.9")
+
+	if _, ok := l.remoteAddrs["1.2.3.4"]; ok {
+		t.Fatal("cooled-off entry should be swept")
+	}
+	if _, ok := l.remoteAddrs["5.6.7.8"]; !ok {
+		t.Fatal("active entry should be kept")
+	}
+	if _, ok := l.remoteAddrs["9.9.9.9"]; !ok {
+		t.Fatal("fresh entry should be kept")
+	}
+}
+
+func TestLoginLimiterCap(t *testing.T) {
+	l := newLoginLimiter()
+	for i := range loginMaxTrackedIPs * 2 {
+		l.recordFailure(fmt.Sprintf("10.%d.%d.1", i/256, i%256))
+	}
+	if got := len(l.remoteAddrs); got != loginMaxTrackedIPs {
+		t.Fatalf("map size = %d, want %d", got, loginMaxTrackedIPs)
+	}
+}
+
+func TestClientRemoteAddr(t *testing.T) {
+	sb, _ := newTestBouncer(t)
+
+	req := httptest.NewRequest(http.MethodPost, "/auth/login", nil)
+	req.RemoteAddr = "192.0.2.1:1234"
+
+	if got := sb.clientRemoteAddr(req); got != "192.0.2.1" {
+		t.Fatalf("no XFF: got %q, want 192.0.2.1", got)
+	}
+
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+	if got := sb.clientRemoteAddr(req); got != "203.0.113.9" {
+		t.Fatalf("XFF: got %q, want 203.0.113.9", got)
+	}
+
+	sb.useFwdRemoteAddr = false
+	if got := sb.clientRemoteAddr(req); got != "192.0.2.1" {
+		t.Fatalf("FwdRemoteAddr off: got %q, want 192.0.2.1", got)
+	}
+}
+
+func TestBouncerOptions(t *testing.T) {
+	author, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { author.Close() })
+
+	sb, err := NewSessionBouncer(author, LoginPath("/signin"), InsecureCookies(true), FwdRemoteAddr(false))
+	if err != nil {
+		t.Fatalf("NewSessionBouncer: %v", err)
+	}
+	if sb.loginPath != "/signin" {
+		t.Errorf("loginPath = %q, want /signin", sb.loginPath)
+	}
+	if !sb.insecureCookies {
+		t.Error("insecureCookies should be set")
+	}
+	if sb.useFwdRemoteAddr {
+		t.Error("useFwdRemoteAddr should be off")
+	}
+
+	def, err := NewSessionBouncer(author)
+	if err != nil {
+		t.Fatalf("NewSessionBouncer with defaults: %v", err)
+	}
+	if def.loginPath != defaultLoginPath {
+		t.Errorf("default loginPath = %q, want %q", def.loginPath, defaultLoginPath)
+	}
+	if !def.useFwdRemoteAddr {
+		t.Error("default useFwdRemoteAddr should be on")
+	}
+	if def.insecureCookies {
+		t.Error("default insecureCookies should be off")
 	}
 }

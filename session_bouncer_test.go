@@ -4,8 +4,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -13,12 +11,16 @@ import (
 func newTestBouncer(t *testing.T) (*SessionBouncer, *Authenticator) {
 	t.Helper()
 	dir := t.TempDir()
-	sb, err := NewSessionBouncer(dir, "/auth/login", false)
+	author, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { author.Close() })
+	sb, err := NewSessionBouncer(author, LoginPath("/auth/login"))
 	if err != nil {
 		t.Fatalf("NewSessionBouncer: %v", err)
 	}
-	t.Cleanup(func() { sb.Close() })
-	return sb, sb.author
+	return sb, author
 }
 
 func okHandler() http.Handler {
@@ -27,14 +29,9 @@ func okHandler() http.Handler {
 	})
 }
 
-func TestNewSessionBouncerValidatesLoginPath(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "store")
-
-	if _, err := NewSessionBouncer(dir, "", false); err == nil {
-		t.Fatal("expected error for empty loginPath")
-	}
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Fatalf("store directory created despite invalid loginPath: %v", err)
+func TestNewSessionBouncerRequiresAuthor(t *testing.T) {
+	if _, err := NewSessionBouncer(nil); err == nil {
+		t.Fatal("expected error for nil authenticator")
 	}
 }
 

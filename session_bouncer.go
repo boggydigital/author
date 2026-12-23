@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 const (
 	applicationJsonContentType = "application/json"
 	CookieKeySession           = "Session"
+	defaultLoginPath           = "/login"
 )
 
 const (
@@ -34,35 +36,54 @@ type SessionTokenExpires struct {
 }
 
 type SessionBouncer struct {
-	author          *Authenticator
-	loginPath       string
-	insecureCookies bool
-	loginLimiter    *loginLimiter // per-IP and per-username failed-login lockout
+	author           *Authenticator
+	loginPath        string
+	insecureCookies  bool
+	useFwdRemoteAddr bool
+	loginLimiter     *loginLimiter // per-IP failed-login lockout
 }
 
-// NewSessionBouncer validates its arguments before touching the filesystem:
-// an invalid call must not leave store directories behind.
-func NewSessionBouncer(dir string, loginPath string, insecureCookies bool, opts ...Option) (*SessionBouncer, error) {
+// BouncerOption configures a SessionBouncer; NewSessionBouncer pre-sets the
+// defaults and each option overrides one setting.
+type BouncerOption func(*SessionBouncer)
 
-	if loginPath == "" {
-		return nil, errors.New("author: login path is required")
-	}
-
-	author, err := New(dir, opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	return &SessionBouncer{
-		author:          author,
-		loginPath:       loginPath,
-		insecureCookies: insecureCookies,
-		loginLimiter:    newLoginLimiter(),
-	}, nil
+// LoginPath sets where unauthenticated browser requests redirect (default
+// "/login").
+func LoginPath(path string) BouncerOption {
+	return func(sb *SessionBouncer) { sb.loginPath = path }
 }
 
-func (sb *SessionBouncer) Close() error {
-	return sb.author.Close()
+// InsecureCookies drops the Secure cookie attribute (default off) for local
+// development over plain HTTP.
+func InsecureCookies(insecure bool) BouncerOption {
+	return func(sb *SessionBouncer) { sb.insecureCookies = insecure }
+}
+
+// FwdRemoteAddr toggles taking the rate-limit client IP from
+// X-Forwarded-For (default on, for deployments behind a sanitizing proxy like
+// Caddy; off means the connection address only).
+func FwdRemoteAddr(use bool) BouncerOption {
+	return func(sb *SessionBouncer) { sb.useFwdRemoteAddr = use }
+}
+
+// NewSessionBouncer consumes an Authenticator the caller owns and closes:
+// the bouncer never touches the filesystem itself.
+func NewSessionBouncer(author *Authenticator, opts ...BouncerOption) (*SessionBouncer, error) {
+
+	if author == nil {
+		return nil, errors.New("author: authenticator is required")
+	}
+
+	sb := &SessionBouncer{
+		author:           author,
+		loginPath:        defaultLoginPath,
+		useFwdRemoteAddr: true,
+		loginLimiter:     newLoginLimiter(),
+	}
+	for _, opt := range opts {
+		opt(sb)
+	}
+	return sb, nil
 }
 
 func (sb *SessionBouncer) MustHaveUsers() error {
@@ -116,6 +137,13 @@ func (sb *SessionBouncer) loginRedirectResponse(w http.ResponseWriter, r *http.R
 func (sb *SessionBouncer) unauthorizedResponse(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("WWW-Authenticate", `Bearer realm="author"`)
 	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+// retryAfterValue renders the Retry-After header value: whole seconds,
+// ceiling, at least 1.
+func (sb *SessionBouncer) retryAfterValue(r *http.Request) string {
+	remaining := sb.loginLimiter.retryAfter(sb.clientRemoteAddr(r))
+	return strconv.Itoa(max(1, int(math.Ceil(remaining.Seconds()))))
 }
 
 // AuthCookie guards next with cookie-based sessions. Unauthenticated requests
@@ -198,7 +226,7 @@ func (sb *SessionBouncer) PostUaUsernamePassword(w http.ResponseWriter, r *http.
 		slog.Debug("author: login rate limited",
 			"remote", r.RemoteAddr,
 		)
-		w.Header().Set("Retry-After", strconv.Itoa(int(loginLockout.Seconds())))
+		w.Header().Set("Retry-After", sb.retryAfterValue(r))
 		http.Error(w, "too many attempts", http.StatusTooManyRequests)
 
 	case errors.Is(err, ErrUsernamePasswordMissing), errors.Is(err, ErrUsernamePasswordMismatch):
@@ -236,7 +264,7 @@ func (sb *SessionBouncer) PostApiUsernamePassword(w http.ResponseWriter, r *http
 		slog.Debug("author: api login rate limited",
 			"remote", r.RemoteAddr,
 		)
-		w.Header().Set("Retry-After", strconv.Itoa(int(loginLockout.Seconds())))
+		w.Header().Set("Retry-After", sb.retryAfterValue(r))
 		http.Error(w, "too many attempts", http.StatusTooManyRequests)
 
 	case errors.Is(err, ErrUsernamePasswordMissing), errors.Is(err, ErrUsernamePasswordMismatch):
@@ -267,19 +295,19 @@ func (sb *SessionBouncer) authUsernamePassword(r *http.Request) (*SessionTokenEx
 		return nil, ErrUsernamePasswordMissing
 	}
 
-	ip := clientRemoteAddr(r)
-	if err := sb.loginLimiter.check(ip, username); err != nil {
+	ip := sb.clientRemoteAddr(r)
+	if err := sb.loginLimiter.check(ip); err != nil {
 		return nil, err
 	}
 
 	sessionToken, err := sb.author.CreateSession(username, password)
 	if err != nil {
 		if errors.Is(err, ErrUsernamePasswordMismatch) {
-			sb.loginLimiter.recordFailure(ip, username)
+			sb.loginLimiter.recordFailure(ip)
 		}
 		return nil, err
 	}
-	sb.loginLimiter.recordSuccess(ip, username)
+	sb.loginLimiter.recordSuccess(ip)
 
 	sessionExpires, err := sb.author.SessionExpiresUtc(sessionToken)
 	if err != nil {
