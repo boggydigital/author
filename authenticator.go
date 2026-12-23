@@ -39,9 +39,9 @@ import (
 	"github.com/boggydigital/kevlar"
 )
 
-// Role identifies a standard authorization role, replacing the deprecated
-// Permission. Each user has exactly one role, assigned explicitly:
-// CreateUser takes the role, SetRole moves the user to a role.
+// Role identifies a standard authorization role. Each user has exactly one
+// role, assigned explicitly: CreateUser takes the role, SetRole moves the
+// user to a role. Unknown roles are rejected.
 type Role string
 
 const (
@@ -200,6 +200,15 @@ func validatePassword(password string) error {
 	return nil
 }
 
+func validateRole(role Role) error {
+
+	if role != RoleStandard && role != RoleElevated {
+		return ErrInvalidRole
+	}
+
+	return nil
+}
+
 func (a *Authenticator) MustHaveUsers() error {
 
 	keys, err := a.userStore.Keys()
@@ -228,6 +237,10 @@ func (a *Authenticator) CreateUser(username, password string, role Role) error {
 	}
 
 	if err := validatePassword(password); err != nil {
+		return err
+	}
+
+	if err := validateRole(role); err != nil {
 		return err
 	}
 
@@ -283,6 +296,10 @@ func (a *Authenticator) CutUser(username string) error {
 
 // SetRole moves the user to the given role, replacing any previous role.
 func (a *Authenticator) SetRole(username string, role Role) error {
+
+	if err := validateRole(role); err != nil {
+		return err
+	}
 
 	a.mtx.Lock()
 	defer a.mtx.Unlock()

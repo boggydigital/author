@@ -14,6 +14,7 @@ var (
 	ErrNoUsers                  = errors.New("author: no users found")
 	ErrInvalidUsername          = errors.New("author: invalid username")
 	ErrInvalidPassword          = errors.New("author: invalid password")
+	ErrInvalidRole              = errors.New("author: invalid role")
 )
 
 // IsNotAuthenticated reports whether err indicates failed authentication.

@@ -255,6 +255,19 @@ func TestCreateUserValidation(t *testing.T) {
 	}
 }
 
+func TestRoleValidation(t *testing.T) {
+
+	a := newTestAuthor(t)
+
+	// an unknown role must be rejected at both write points
+	if err := a.CreateUser("alice", "pw-alice", Role("admin")); !errors.Is(err, ErrInvalidRole) {
+		t.Errorf("CreateUser unknown role = %v, want ErrInvalidRole", err)
+	}
+	if err := a.SetRole("alice", Role("admin")); !errors.Is(err, ErrInvalidRole) {
+		t.Errorf("SetRole unknown role = %v, want ErrInvalidRole", err)
+	}
+}
+
 func TestCaseCollision(t *testing.T) {
 
 	a := newTestAuthor(t)
