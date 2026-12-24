@@ -13,12 +13,15 @@ import (
 
 const (
 	applicationJsonContentType = "application/json"
-	CookieKeySession           = "Session"
-	defaultLoginPath           = "/login"
+	// CookieKeySession is the session cookie name.
+	CookieKeySession = "Session"
+	defaultLoginPath = "/login"
 )
 
 const (
+	// UsernameParam is the login form field for the username.
 	UsernameParam = "username"
+	// PasswordParam is the login form field for the password.
 	PasswordParam = "password"
 
 	// maxLoginBodyBytes caps the login body: the urlencoded form of the
@@ -30,17 +33,22 @@ const (
 // crossOriginProtection guards browser POSTs against cross-site requests (CSRF).
 var crossOriginProtection = &http.CrossOriginProtection{}
 
+// SessionTokenExpires is a session token with its expiry, served as JSON by
+// the API login and session endpoints.
 type SessionTokenExpires struct {
 	Token      string    `json:"token"`
 	ExpiresUtc time.Time `json:"expires-utc"`
 }
 
+// SessionBouncer guards HTTP handlers with cookie or bearer sessions and
+// serves the login, logout and session endpoints over an Authenticator.
 type SessionBouncer struct {
 	author           *Authenticator
 	loginPath        string
 	insecureCookies  bool
 	useFwdRemoteAddr bool
 	loginLimiter     *loginLimiter // per-IP failed-login lockout
+	logger           *slog.Logger
 }
 
 // BouncerOption configures a SessionBouncer; NewSessionBouncer pre-sets the
@@ -66,6 +74,16 @@ func FwdRemoteAddr(use bool) BouncerOption {
 	return func(sb *SessionBouncer) { sb.useFwdRemoteAddr = use }
 }
 
+// Logger routes the bouncer's logs to l (default slog.Default); a nil l
+// keeps the default.
+func Logger(l *slog.Logger) BouncerOption {
+	return func(sb *SessionBouncer) {
+		if l != nil {
+			sb.logger = l
+		}
+	}
+}
+
 // NewSessionBouncer consumes an Authenticator the caller owns and closes:
 // the bouncer never touches the filesystem itself.
 func NewSessionBouncer(author *Authenticator, opts ...BouncerOption) (*SessionBouncer, error) {
@@ -79,6 +97,7 @@ func NewSessionBouncer(author *Authenticator, opts ...BouncerOption) (*SessionBo
 		loginPath:        defaultLoginPath,
 		useFwdRemoteAddr: true,
 		loginLimiter:     newLoginLimiter(),
+		logger:           slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(sb)
@@ -86,6 +105,7 @@ func NewSessionBouncer(author *Authenticator, opts ...BouncerOption) (*SessionBo
 	return sb, nil
 }
 
+// MustHaveUsers returns ErrNoUsers when no users exist.
 func (sb *SessionBouncer) MustHaveUsers() error {
 	return sb.author.MustHaveUsers()
 }
@@ -182,7 +202,7 @@ func (sb *SessionBouncer) guard(source tokenSource, deny func(http.ResponseWrite
 			deny(w, r)
 
 		case errors.Is(err, ErrRoleNotSatisfied):
-			slog.Debug("author: required role not granted",
+			sb.logger.Debug("author: required role not granted",
 				"path", r.URL.Path,
 				"method", r.Method,
 			)
@@ -190,7 +210,7 @@ func (sb *SessionBouncer) guard(source tokenSource, deny func(http.ResponseWrite
 
 		default:
 			// store or unexpected errors: generic body, real error logged
-			slog.Debug("author: authorization error",
+			sb.logger.Error("author: authorization error",
 				"path", r.URL.Path,
 				"method", r.Method,
 				"err", err,
@@ -210,7 +230,7 @@ func (sb *SessionBouncer) PostUaUsernamePassword(w http.ResponseWriter, r *http.
 	}
 
 	if err := crossOriginProtection.Check(r); err != nil {
-		slog.Debug("author: cross-origin login rejected", "err", err)
+		sb.logger.Debug("author: cross-origin login rejected", "err", err)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -223,20 +243,20 @@ func (sb *SessionBouncer) PostUaUsernamePassword(w http.ResponseWriter, r *http.
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 
 	case errors.Is(err, ErrTooManyAttempts):
-		slog.Debug("author: login rate limited",
+		sb.logger.Debug("author: login rate limited",
 			"remote", r.RemoteAddr,
 		)
 		w.Header().Set("Retry-After", sb.retryAfterValue(r))
 		http.Error(w, "too many attempts", http.StatusTooManyRequests)
 
 	case errors.Is(err, ErrUsernamePasswordMissing), errors.Is(err, ErrUsernamePasswordMismatch):
-		slog.Debug("author: failed login",
+		sb.logger.Debug("author: failed login",
 			"remote", r.RemoteAddr,
 		)
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 
 	default:
-		slog.Debug("author: login error", "err", err)
+		sb.logger.Error("author: login error", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 	}
 }
@@ -257,24 +277,24 @@ func (sb *SessionBouncer) PostApiUsernamePassword(w http.ResponseWriter, r *http
 		w.Header().Set("Content-Type", applicationJsonContentType)
 		w.Header().Set("Cache-Control", "no-store")
 		if err = json.MarshalWrite(w, ste); err != nil {
-			slog.Debug("author: encoding session token", "err", err)
+			sb.logger.Debug("author: encoding session token", "err", err)
 		}
 
 	case errors.Is(err, ErrTooManyAttempts):
-		slog.Debug("author: api login rate limited",
+		sb.logger.Debug("author: api login rate limited",
 			"remote", r.RemoteAddr,
 		)
 		w.Header().Set("Retry-After", sb.retryAfterValue(r))
 		http.Error(w, "too many attempts", http.StatusTooManyRequests)
 
 	case errors.Is(err, ErrUsernamePasswordMissing), errors.Is(err, ErrUsernamePasswordMismatch):
-		slog.Debug("author: failed api login",
+		sb.logger.Debug("author: failed api login",
 			"remote", r.RemoteAddr,
 		)
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 
 	default:
-		slog.Debug("author: login error", "err", err)
+		sb.logger.Error("author: login error", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 	}
 }
@@ -336,14 +356,14 @@ func (sb *SessionBouncer) AuthApiSession(w http.ResponseWriter, r *http.Request)
 			sb.unauthorizedResponse(w, r)
 			return
 		}
-		slog.Debug("author: session error", "err", err)
+		sb.logger.Error("author: session error", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	sessionExpires, err := sb.author.SessionExpiresUtc(sessionToken)
 	if err != nil {
-		slog.Debug("author: session expiry error", "err", err)
+		sb.logger.Error("author: session expiry error", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -354,7 +374,7 @@ func (sb *SessionBouncer) AuthApiSession(w http.ResponseWriter, r *http.Request)
 		Token:      sessionToken,
 		ExpiresUtc: sessionExpires,
 	}); err != nil {
-		slog.Debug("author: encoding session token", "err", err)
+		sb.logger.Debug("author: encoding session token", "err", err)
 	}
 }
 
@@ -364,7 +384,10 @@ func (sb *SessionBouncer) DeauthCookieSession(w http.ResponseWriter, r *http.Req
 
 	if sessionToken, err := cookieToken(r); err == nil {
 		if err = sb.author.CutSession(sessionToken); err != nil {
-			slog.Debug("author: cut session failed", "err", err)
+			// the session lives: logout must not report success
+			sb.logger.Warn("author: cut session failed", "err", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
 		}
 	}
 
@@ -383,13 +406,17 @@ func (sb *SessionBouncer) DeauthSessionBearer(w http.ResponseWriter, r *http.Req
 
 	if sessionToken, err := bearerToken(r); err == nil {
 		if err = sb.author.CutSession(sessionToken); err != nil {
-			slog.Debug("author: cut session failed", "err", err)
+			// the session lives: logout must not report success
+			sb.logger.Warn("author: cut session failed", "err", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
 		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// GetCookieRole returns the role of the request's cookie session.
 func (sb *SessionBouncer) GetCookieRole(r *http.Request) (Role, error) {
 
 	sessionToken, err := cookieToken(r)
@@ -400,6 +427,7 @@ func (sb *SessionBouncer) GetCookieRole(r *http.Request) (Role, error) {
 	return sb.author.GetSessionRole(sessionToken)
 }
 
+// GetBearerRole returns the role of the request's bearer session.
 func (sb *SessionBouncer) GetBearerRole(r *http.Request) (Role, error) {
 
 	sessionToken, err := bearerToken(r)

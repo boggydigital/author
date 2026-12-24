@@ -308,7 +308,8 @@ func TestCaseCollision(t *testing.T) {
 	role, err := a.GetUserRole("Bob")
 	if err != nil {
 		t.Fatalf("GetUserRole: %v", err)
-	} else if role != RoleStandard {
+	}
+	if role != RoleStandard {
 		t.Errorf("Bob role = %q, want %q", role, RoleStandard)
 	}
 	if err := a.Authenticate("Bob", "pw-bob"); err != nil {
@@ -669,14 +670,16 @@ func TestPerformMaintenance(t *testing.T) {
 	sd, err := a.getSession(expired)
 	if err != nil {
 		t.Fatalf("getSession expired: %v", err)
-	} else if sd != nil {
+	}
+	if sd != nil {
 		t.Error("expired session still present after maintenance")
 	}
 
 	sd, err = a.getSession(fresh)
 	if err != nil {
 		t.Fatalf("getSession fresh: %v", err)
-	} else if sd == nil {
+	}
+	if sd == nil {
 		t.Error("fresh session removed by maintenance")
 	}
 }
@@ -707,7 +710,8 @@ func TestLastUsedThrottle(t *testing.T) {
 	sd, err := a.getSession(token)
 	if err != nil {
 		t.Fatalf("getSession: %v", err)
-	} else if sd == nil {
+	}
+	if sd == nil {
 		t.Fatal("getSession: session missing")
 	}
 	if sd.LastUsedUtc != fresh {
@@ -732,7 +736,8 @@ func TestLastUsedThrottle(t *testing.T) {
 	sd, err = a.getSession(token)
 	if err != nil {
 		t.Fatalf("getSession: %v", err)
-	} else if sd == nil {
+	}
+	if sd == nil {
 		t.Fatal("getSession: session missing")
 	}
 	if sd.LastUsedUtc <= stale {
@@ -819,4 +824,81 @@ func TestNewRejectsBadBcryptCost(t *testing.T) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("store directories created despite invalid cost: %v", err)
 	}
+}
+
+func TestMaxUsernamePasswordLen(t *testing.T) {
+	usernameLen, passwordLen := MaxUsernamePasswordLen()
+
+	if err := validateUsername(strings.Repeat("a", usernameLen)); err != nil {
+		t.Errorf("max-length username rejected: %v", err)
+	}
+	if err := validateUsername(strings.Repeat("a", usernameLen+1)); !errors.Is(err, ErrInvalidUsername) {
+		t.Errorf("over-length username: got %v, want ErrInvalidUsername", err)
+	}
+	if err := validatePassword(strings.Repeat("a", passwordLen)); err != nil {
+		t.Errorf("max-length password rejected: %v", err)
+	}
+	if err := validatePassword(strings.Repeat("a", passwordLen+1)); !errors.Is(err, ErrInvalidPassword) {
+		t.Errorf("over-length password: got %v, want ErrInvalidPassword", err)
+	}
+}
+
+func FuzzValidateUsername(f *testing.F) {
+	f.Add("alice")
+	f.Add("bob_99-x")
+	f.Add("")
+	f.Add(strings.Repeat("a", 128))
+	f.Add(strings.Repeat("a", 129))
+	f.Add("ünïcödé")
+	f.Fuzz(func(t *testing.T, username string) {
+		err := validateUsername(username)
+		if err == nil {
+			if len(username) == 0 || len(username) > maxUsernameLength {
+				t.Fatalf("accepted out-of-bounds length %d", len(username))
+			}
+			for _, c := range username {
+				if !strings.ContainsRune(allowedUsernameChars, c) {
+					t.Fatalf("accepted invalid character %q", c)
+				}
+			}
+			return
+		}
+		if !errors.Is(err, ErrInvalidUsername) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func FuzzValidatePassword(f *testing.F) {
+	f.Add("hunter2")
+	f.Add("")
+	f.Add(strings.Repeat("a", 72))
+	f.Add(strings.Repeat("a", 73))
+	f.Fuzz(func(t *testing.T, password string) {
+		err := validatePassword(password)
+		if err == nil {
+			if len(password) == 0 || len(password) > maxPasswordBytes {
+				t.Fatalf("accepted out-of-bounds length %d", len(password))
+			}
+			return
+		}
+		if !errors.Is(err, ErrInvalidPassword) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func FuzzSessionKey(f *testing.F) {
+	f.Add("token")
+	f.Add("")
+	f.Add(strings.Repeat("x", 100))
+	f.Fuzz(func(t *testing.T, token string) {
+		key := sessionKey(token)
+		if key != sessionKey(token) {
+			t.Fatal("sessionKey is not deterministic")
+		}
+		if len(key) != 64 {
+			t.Fatalf("key length %d, want 64", len(key))
+		}
+	})
 }

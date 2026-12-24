@@ -45,7 +45,9 @@ import (
 type Role string
 
 const (
+	// RoleStandard is the standard role: ordinary access.
 	RoleStandard Role = "standard"
+	// RoleElevated is the elevated role: privileged access.
 	RoleElevated Role = "elevated"
 )
 
@@ -70,6 +72,9 @@ const (
 	allowedUsernameChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
 
+// Authenticator is the author store: users and sessions over kevlar with
+// bcrypt password hashing and single-role authorization. Use New to
+// construct; see New for the audience and concurrency contract.
 type Authenticator struct {
 	userStore    *kevlar.Store
 	sessionStore *kevlar.Store
@@ -197,6 +202,7 @@ func openStores(dir string, open func(string, string) (*kevlar.Store, error), op
 	return a, nil
 }
 
+// Close closes both stores, joining any errors.
 func (a *Authenticator) Close() error {
 	return errors.Join(a.userStore.Close(), a.sessionStore.Close())
 }
@@ -234,6 +240,14 @@ func validateRole(role Role) error {
 	return nil
 }
 
+// MaxUsernamePasswordLen returns the maximum username length and password
+// length enforced by CreateUser, so HTTP handlers can bound request
+// bodies without duplicating constants.
+func MaxUsernamePasswordLen() (usernameLen, passwordLen int) {
+	return maxUsernameLength, maxPasswordBytes
+}
+
+// MustHaveUsers returns ErrNoUsers when the user store is empty.
 func (a *Authenticator) MustHaveUsers() error {
 
 	keys, err := a.userStore.Keys()
@@ -248,6 +262,7 @@ func (a *Authenticator) MustHaveUsers() error {
 	return ErrNoUsers
 }
 
+// HasUser reports whether username exists.
 func (a *Authenticator) HasUser(username string) (bool, error) {
 	return a.userStore.Has(username)
 }
@@ -332,7 +347,8 @@ func (a *Authenticator) SetRole(username string, role Role) error {
 	ud, err := a.getUser(username)
 	if err != nil {
 		return err
-	} else if ud == nil {
+	}
+	if ud == nil {
 		return ErrUsernameNotFound
 	}
 
@@ -345,17 +361,22 @@ func (a *Authenticator) SetRole(username string, role Role) error {
 	return nil
 }
 
+// GetUserRole returns the user's current role, or ErrUsernameNotFound.
 func (a *Authenticator) GetUserRole(username string) (Role, error) {
 
 	ud, err := a.getUser(username)
 	if err != nil {
 		return "", err
-	} else if ud == nil {
+	}
+	if ud == nil {
 		return "", ErrUsernameNotFound
 	}
 	return ud.Role, nil
 }
 
+// Authenticate verifies username and password against the stored hash.
+// Unknown users burn a dummy bcrypt compare and return the same error as
+// a wrong password, so the two are indistinguishable.
 func (a *Authenticator) Authenticate(username, password string) error {
 
 	ud, err := a.getUser(username)
@@ -389,6 +410,8 @@ func (a *Authenticator) Authenticate(username, password string) error {
 	return nil
 }
 
+// CreateSession verifies credentials and issues a fresh session token;
+// each login gets its own session.
 func (a *Authenticator) CreateSession(username, password string) (string, error) {
 
 	if err := a.Authenticate(username, password); err != nil {
@@ -414,12 +437,15 @@ func (a *Authenticator) CreateSession(username, password string) (string, error)
 	return session, nil
 }
 
+// SessionExpiresUtc returns a session's effective expiry: the absolute
+// lifetime capped by the idle timeout.
 func (a *Authenticator) SessionExpiresUtc(session string) (time.Time, error) {
 
 	sd, err := a.getSession(session)
 	if err != nil {
 		return time.Time{}, err
-	} else if sd == nil {
+	}
+	if sd == nil {
 		return time.Time{}, ErrSessionNotValid
 	}
 	return a.sessionExpiryUtc(sd), nil
@@ -453,7 +479,8 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 	sd, err := a.getSession(session)
 	if err != nil {
 		return err
-	} else if sd == nil {
+	}
+	if sd == nil {
 		return ErrSessionNotValid
 	}
 
@@ -463,7 +490,8 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 	exists, err := a.userStore.Has(sd.Username)
 	if err != nil {
 		return err
-	} else if !exists {
+	}
+	if !exists {
 		slog.Debug("author: session user gone", "key", sessionKey(session), "username", sd.Username)
 		if err = a.cutSession(session); err != nil {
 			return err
@@ -492,14 +520,16 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 	}
 
 	sd.LastUsedUtc = timeNowUtc.Unix()
-	// best-effort: authorization already succeeded — a bookkeeping write
-	// failure must not fail the request
+	// best-effort by design: authorization already succeeded; a disk that
+	// cannot write here fails the next Set, which the server layer turns
+	// into a logged 500
 	if err = a.putSession(session, sd); err != nil {
-		slog.Error("author: last-used refresh failed", "key", sessionKey(session), "err", err)
+		slog.Debug("author: last-used refresh failed", "key", sessionKey(session), "err", err)
 	}
 	return nil
 }
 
+// CutSession removes a session, invalidating its token.
 func (a *Authenticator) CutSession(session string) error {
 
 	a.mtx.Lock()
@@ -520,6 +550,7 @@ func (a *Authenticator) cutSession(session string) error {
 	return nil
 }
 
+// CutUserSessions cuts every session belonging to username.
 func (a *Authenticator) CutUserSessions(username string) error {
 
 	a.mtx.Lock()
@@ -557,7 +588,8 @@ func (a *Authenticator) cutSessionsIf(pred func(*sessionData) bool) (int, error)
 		rc, err := a.sessionStore.Get(key)
 		if errors.Is(err, kevlar.ErrKeyNotFound) {
 			continue
-		} else if err != nil {
+		}
+		if err != nil {
 			return count, err
 		}
 		var sd sessionData
@@ -621,14 +653,16 @@ func (a *Authenticator) GetSessionRole(session string) (Role, error) {
 	sd, err := a.getSession(session)
 	if err != nil {
 		return "", err
-	} else if sd == nil {
+	}
+	if sd == nil {
 		return "", ErrSessionNotValid
 	}
 
 	ud, err := a.getUser(sd.Username)
 	if err != nil {
 		return "", err
-	} else if ud == nil {
+	}
+	if ud == nil {
 		return "", ErrSessionNotValid
 	}
 
@@ -669,7 +703,8 @@ func (a *Authenticator) getUser(username string) (*userData, error) {
 	rc, err := a.userStore.Get(username)
 	if errors.Is(err, kevlar.ErrKeyNotFound) {
 		return nil, nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
@@ -696,7 +731,8 @@ func (a *Authenticator) getSession(token string) (*sessionData, error) {
 	rc, err := a.sessionStore.Get(sessionKey(token))
 	if errors.Is(err, kevlar.ErrKeyNotFound) {
 		return nil, nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
