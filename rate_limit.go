@@ -156,6 +156,9 @@ func (l *loginLimiter) sweepExpired(now time.Time) {
 // entry — a locked entry is exactly what an attacker wants shed. The
 // overflowing entry is itself unlocked, so the all-locked fallback is
 // unreachable today; it only guards the loop against a future hang.
+// Accepted: a map full of locked entries evicts each new IP at once —
+// untracked until cool-off — but saturating it costs 256 sources × 5
+// failed logins, a high bar for a personal service.
 func (l *loginLimiter) evictOverCap(now time.Time) {
 	for len(l.remoteAddrs) > loginMaxTrackedIPs {
 		oldestIP, oldest, found := "", time.Time{}, false
