@@ -379,8 +379,20 @@ func (sb *SessionBouncer) AuthApiSession(w http.ResponseWriter, r *http.Request)
 }
 
 // DeauthCookieSession cuts the cookie session, clears the cookie and
-// redirects with 303 (a POST logout must not re-POST on redirect).
+// redirects with 303 (a POST logout must not re-POST on redirect). It is
+// POST-only and cross-origin checked, so a cross-site request cannot log out.
 func (sb *SessionBouncer) DeauthCookieSession(w http.ResponseWriter, r *http.Request) {
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if err := crossOriginProtection.Check(r); err != nil {
+		sb.logger.Debug("author: cross-origin logout rejected", "err", err)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 
 	if sessionToken, err := cookieToken(r); err == nil {
 		if err = sb.author.CutSession(sessionToken); err != nil {

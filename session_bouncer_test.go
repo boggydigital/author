@@ -271,6 +271,42 @@ func TestLogoutCookieClearsAndRedirects(t *testing.T) {
 	}
 }
 
+func TestLogoutCookiePOSTOnly(t *testing.T) {
+	sb, _ := newTestBouncer(t)
+
+	r := httptest.NewRequest(http.MethodGet, "/auth/logout", nil)
+	w := httptest.NewRecorder()
+	sb.DeauthCookieSession(w, r)
+
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405 for GET logout", w.Code)
+	}
+}
+
+func TestLogoutCookieCSRFRejected(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	r.AddCookie(&http.Cookie{Name: CookieKeySession, Value: token})
+	r.Header.Set("Origin", "https://evil.example")
+	w := httptest.NewRecorder()
+	sb.DeauthCookieSession(w, r)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for cross-origin logout", w.Code)
+	}
+	// a rejected cross-origin logout must not cut the session
+	if err := a.AuthenticateSession(token); err != nil {
+		t.Errorf("session cut by cross-origin logout: %v", err)
+	}
+}
+
 func TestLogoutBearer204(t *testing.T) {
 	sb, a := newTestBouncer(t)
 	makeUser(t, a, "alice", "pw-alice", RoleStandard)

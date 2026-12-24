@@ -15,6 +15,8 @@
 //   - One session per login; tokens are stored hashed, never in plaintext.
 //   - Revocation is complete: CutUser cuts all of the user's sessions, and a
 //     session stops authenticating when its user is gone.
+//   - Usernames are case-insensitive: lowercased at every entry point, so
+//     case variants cannot duplicate accounts or resurrect revoked ones.
 //   - Authorization is role-based: each user carries exactly one role,
 //     assigned explicitly at CreateUser and moved with SetRole.
 package author
@@ -207,6 +209,13 @@ func (a *Authenticator) Close() error {
 	return errors.Join(a.userStore.Close(), a.sessionStore.Close())
 }
 
+// normalizeUsername lowercases a username so case variants ("Bob", "BOB")
+// name one account. Filesystems may be case-insensitive, so the canonical
+// form must be fixed before any store access or session write.
+func normalizeUsername(username string) string {
+	return strings.ToLower(username)
+}
+
 func validateUsername(username string) error {
 
 	if len(username) == 0 || len(username) > maxUsernameLength {
@@ -241,8 +250,8 @@ func validateRole(role Role) error {
 }
 
 // MaxUsernamePasswordLen returns the maximum username length and password
-// length enforced by CreateUser, so HTTP handlers can bound request
-// bodies without duplicating constants.
+// length enforced by CreateUser. Two values: the http layer adds the
+// username as-is but scales the password by 3 under urlencoding.
 func MaxUsernamePasswordLen() (usernameLen, passwordLen int) {
 	return maxUsernameLength, maxPasswordBytes
 }
@@ -264,6 +273,9 @@ func (a *Authenticator) MustHaveUsers() error {
 
 // HasUser reports whether username exists.
 func (a *Authenticator) HasUser(username string) (bool, error) {
+
+	username = normalizeUsername(username)
+
 	return a.userStore.Has(username)
 }
 
@@ -271,6 +283,8 @@ func (a *Authenticator) HasUser(username string) (bool, error) {
 // or implied. Changing a password is CutUser followed by CreateUser with the
 // new password and role.
 func (a *Authenticator) CreateUser(username, password string, role Role) error {
+
+	username = normalizeUsername(username)
 
 	if err := validateUsername(username); err != nil {
 		return err
@@ -319,6 +333,8 @@ func (a *Authenticator) CreateUser(username, password string, role Role) error {
 // CutUser removes the user and cuts all of the user's sessions.
 func (a *Authenticator) CutUser(username string) error {
 
+	username = normalizeUsername(username)
+
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
 
@@ -336,6 +352,8 @@ func (a *Authenticator) CutUser(username string) error {
 
 // SetRole moves the user to the given role, replacing any previous role.
 func (a *Authenticator) SetRole(username string, role Role) error {
+
+	username = normalizeUsername(username)
 
 	if err := validateRole(role); err != nil {
 		return err
@@ -364,6 +382,8 @@ func (a *Authenticator) SetRole(username string, role Role) error {
 // GetUserRole returns the user's current role, or ErrUsernameNotFound.
 func (a *Authenticator) GetUserRole(username string) (Role, error) {
 
+	username = normalizeUsername(username)
+
 	ud, err := a.getUser(username)
 	if err != nil {
 		return "", err
@@ -378,6 +398,8 @@ func (a *Authenticator) GetUserRole(username string) (Role, error) {
 // Unknown users burn a dummy bcrypt compare and return the same error as
 // a wrong password, so the two are indistinguishable.
 func (a *Authenticator) Authenticate(username, password string) error {
+
+	username = normalizeUsername(username)
 
 	ud, err := a.getUser(username)
 	if err != nil {
@@ -413,6 +435,8 @@ func (a *Authenticator) Authenticate(username, password string) error {
 // CreateSession verifies credentials and issues a fresh session token;
 // each login gets its own session.
 func (a *Authenticator) CreateSession(username, password string) (string, error) {
+
+	username = normalizeUsername(username)
 
 	if err := a.Authenticate(username, password); err != nil {
 		return "", err
@@ -476,27 +500,36 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
 
+	_, _, err := a.authenticateSession(session)
+	return err
+}
+
+// authenticateSession validates a session and returns its session and user
+// records; reading the user with getUser folds the existence check into the
+// record fetch so GetSessionRole reuses one locked pass. Caller must hold
+// a.mtx.
+func (a *Authenticator) authenticateSession(session string) (*sessionData, *userData, error) {
+
 	sd, err := a.getSession(session)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if sd == nil {
-		return ErrSessionNotValid
+		return nil, nil, ErrSessionNotValid
 	}
 
 	timeNowUtc := time.Now().UTC()
 
-	// the user must still exist
-	exists, err := a.userStore.Has(sd.Username)
+	ud, err := a.getUser(sd.Username)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	if !exists {
+	if ud == nil {
 		slog.Debug("author: session user gone", "key", sessionKey(session), "username", sd.Username)
 		if err = a.cutSession(session); err != nil {
-			return err
+			return nil, nil, err
 		}
-		return ErrSessionNotValid
+		return nil, nil, ErrSessionNotValid
 	}
 
 	expires := a.sessionExpiryUtc(sd)
@@ -507,26 +540,25 @@ func (a *Authenticator) AuthenticateSession(session string) error {
 			"expires", expires,
 		)
 		if err = a.cutSession(session); err != nil {
-			return err
+			return nil, nil, err
 		}
-		return ErrSessionExpired
+		return nil, nil, ErrSessionExpired
 	}
 
 	// sliding last-used tracking, throttled to at most one write per
 	// lastUsedRefresh per session: the idle deadline shifts by at most the
 	// refresh interval, negligible against the default timeout.
-	if timeNowUtc.Unix()-sd.LastUsedUtc < int64(lastUsedRefresh.Seconds()) {
-		return nil
+	if timeNowUtc.Unix()-sd.LastUsedUtc >= int64(lastUsedRefresh.Seconds()) {
+		sd.LastUsedUtc = timeNowUtc.Unix()
+		// best-effort by design: authorization already succeeded; a disk that
+		// cannot write here fails the next Set, which the server layer turns
+		// into a logged 500
+		if err = a.putSession(session, sd); err != nil {
+			slog.Debug("author: last-used refresh failed", "key", sessionKey(session), "err", err)
+		}
 	}
 
-	sd.LastUsedUtc = timeNowUtc.Unix()
-	// best-effort by design: authorization already succeeded; a disk that
-	// cannot write here fails the next Set, which the server layer turns
-	// into a logged 500
-	if err = a.putSession(session, sd); err != nil {
-		slog.Debug("author: last-used refresh failed", "key", sessionKey(session), "err", err)
-	}
-	return nil
+	return sd, ud, nil
 }
 
 // CutSession removes a session, invalidating its token.
@@ -552,6 +584,8 @@ func (a *Authenticator) cutSession(session string) error {
 
 // CutUserSessions cuts every session belonging to username.
 func (a *Authenticator) CutUserSessions(username string) error {
+
+	username = normalizeUsername(username)
 
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
@@ -646,24 +680,12 @@ func (a *Authenticator) PerformMaintenance() error {
 // ErrSessionNotValid, expired ones ErrSessionExpired.
 func (a *Authenticator) GetSessionRole(session string) (Role, error) {
 
-	if err := a.AuthenticateSession(session); err != nil {
-		return "", err
-	}
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
 
-	sd, err := a.getSession(session)
+	_, ud, err := a.authenticateSession(session)
 	if err != nil {
 		return "", err
-	}
-	if sd == nil {
-		return "", ErrSessionNotValid
-	}
-
-	ud, err := a.getUser(sd.Username)
-	if err != nil {
-		return "", err
-	}
-	if ud == nil {
-		return "", ErrSessionNotValid
 	}
 
 	return ud.Role, nil

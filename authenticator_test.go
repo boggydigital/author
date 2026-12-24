@@ -317,6 +317,30 @@ func TestCaseCollision(t *testing.T) {
 	}
 }
 
+func TestCaseVariantSessionCut(t *testing.T) {
+
+	a := newTestAuthor(t)
+	makeUser(t, a, "bob", "pw-bob", RoleStandard)
+
+	// a case-variant login must not escape revocation: on a case-insensitive
+	// filesystem "BOB" would authenticate, and CutUser("bob") matching the
+	// stored username exactly would miss the session
+	session, err := a.CreateSession("BOB", "pw-bob")
+	if err != nil {
+		t.Fatalf("CreateSession case variant: %v", err)
+	}
+
+	if err := a.CutUser("bob"); err != nil {
+		t.Fatalf("CutUser: %v", err)
+	}
+
+	// re-create the user: the case-variant session must not resurrect
+	makeUser(t, a, "bob", "pw-bob2", RoleStandard)
+	if err := a.AuthenticateSession(session); !errors.Is(err, ErrSessionNotValid) {
+		t.Errorf("case-variant session after CutUser + recreate = %v, want ErrSessionNotValid", err)
+	}
+}
+
 func TestMustHaveRoles(t *testing.T) {
 	a := newTestAuthor(t)
 	makeUser(t, a, "alice", "pw-alice", RoleStandard)
