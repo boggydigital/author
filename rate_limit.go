@@ -44,13 +44,12 @@ func newLoginLimiter() *loginLimiter {
 	}
 }
 
-// clientRemoteAddr returns the client IP for rate limiting: X-Forwarded-For
-// when useFwdRemoteAddr is set (safe only behind a proxy like Caddy that
-// replaces client-supplied values), else the connection address.
+// clientRemoteAddr returns the client IP for rate limiting: the caller's
+// remoteAddrFunc result when set (and non-empty), else the connection address.
 func (sb *SessionBouncer) clientRemoteAddr(r *http.Request) string {
-	if sb.useFwdRemoteAddr {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			return xff
+	if sb.remoteAddrFunc != nil {
+		if addr := sb.remoteAddrFunc(r); addr != "" {
+			return addr
 		}
 	}
 	if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {

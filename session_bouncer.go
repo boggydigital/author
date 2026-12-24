@@ -43,12 +43,12 @@ type SessionTokenExpires struct {
 // SessionBouncer guards HTTP handlers with cookie or bearer sessions and
 // serves the login, logout and session endpoints over an Authenticator.
 type SessionBouncer struct {
-	author           *Authenticator
-	loginPath        string
-	insecureCookies  bool
-	useFwdRemoteAddr bool
-	loginLimiter     *loginLimiter // per-IP failed-login lockout
-	logger           *slog.Logger
+	author          *Authenticator
+	loginPath       string
+	insecureCookies bool
+	remoteAddrFunc  func(*http.Request) string
+	loginLimiter    *loginLimiter // per-IP failed-login lockout
+	logger          *slog.Logger
 }
 
 // BouncerOption configures a SessionBouncer; NewSessionBouncer pre-sets the
@@ -67,11 +67,23 @@ func InsecureCookies(insecure bool) BouncerOption {
 	return func(sb *SessionBouncer) { sb.insecureCookies = insecure }
 }
 
-// FwdRemoteAddr toggles taking the rate-limit client IP from
-// X-Forwarded-For (default on, for deployments behind a sanitizing proxy like
-// Caddy; off means the connection address only).
-func FwdRemoteAddr(use bool) BouncerOption {
-	return func(sb *SessionBouncer) { sb.useFwdRemoteAddr = use }
+// RemoteAddrFunc supplies the rate-limit client address; the returned string
+// keys the login limiter, so behind a proxy it must come from a header the
+// proxy controls (RemoteAddrFromXFF). Default: the connection address.
+func RemoteAddrFunc(f func(*http.Request) string) BouncerOption {
+	return func(sb *SessionBouncer) { sb.remoteAddrFunc = f }
+}
+
+// RemoteAddrFromXFF returns the last X-Forwarded-For value: the entry the
+// edge proxy appended. Earlier entries and the raw chain are client-controlled
+// when the proxy appends, so only the last is trustworthy.
+func RemoteAddrFromXFF(r *http.Request) string {
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return ""
+	}
+	addrs := strings.Split(xff, ",")
+	return strings.TrimSpace(addrs[len(addrs)-1])
 }
 
 // Logger routes the bouncer's logs to l (default slog.Default); a nil l
@@ -93,11 +105,10 @@ func NewSessionBouncer(author *Authenticator, opts ...BouncerOption) (*SessionBo
 	}
 
 	sb := &SessionBouncer{
-		author:           author,
-		loginPath:        defaultLoginPath,
-		useFwdRemoteAddr: true,
-		loginLimiter:     newLoginLimiter(),
-		logger:           slog.Default(),
+		author:       author,
+		loginPath:    defaultLoginPath,
+		loginLimiter: newLoginLimiter(),
+		logger:       slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(sb)

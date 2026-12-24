@@ -179,19 +179,44 @@ func TestClientRemoteAddr(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/auth/login", nil)
 	req.RemoteAddr = "192.0.2.1:1234"
-
-	if got := sb.clientRemoteAddr(req); got != "192.0.2.1" {
-		t.Fatalf("no XFF: got %q, want 192.0.2.1", got)
-	}
-
 	req.Header.Set("X-Forwarded-For", "203.0.113.9")
-	if got := sb.clientRemoteAddr(req); got != "203.0.113.9" {
-		t.Fatalf("XFF: got %q, want 203.0.113.9", got)
+
+	// default (no remoteAddrFunc): the connection address, XFF ignored
+	if got := sb.clientRemoteAddr(req); got != "192.0.2.1" {
+		t.Fatalf("default: got %q, want 192.0.2.1", got)
 	}
 
-	sb.useFwdRemoteAddr = false
+	// a supplied func decides the address
+	sb.remoteAddrFunc = func(r *http.Request) string { return "198.51.100.7" }
+	if got := sb.clientRemoteAddr(req); got != "198.51.100.7" {
+		t.Fatalf("func: got %q, want 198.51.100.7", got)
+	}
+
+	// an empty func result falls back to the connection address
+	sb.remoteAddrFunc = func(r *http.Request) string { return "" }
 	if got := sb.clientRemoteAddr(req); got != "192.0.2.1" {
-		t.Fatalf("FwdRemoteAddr off: got %q, want 192.0.2.1", got)
+		t.Fatalf("empty func: got %q, want 192.0.2.1", got)
+	}
+}
+
+func TestRemoteAddrFromXFF(t *testing.T) {
+	// the last value is the entry the edge proxy appended; earlier entries
+	// are client-controlled
+	r := httptest.NewRequest(http.MethodPost, "/x", nil)
+	r.Header.Set("X-Forwarded-For", "203.0.113.1, 198.51.100.2")
+	if got := RemoteAddrFromXFF(r); got != "198.51.100.2" {
+		t.Fatalf("chain: got %q, want 198.51.100.2", got)
+	}
+
+	r = httptest.NewRequest(http.MethodPost, "/x", nil)
+	r.Header.Set("X-Forwarded-For", "203.0.113.5")
+	if got := RemoteAddrFromXFF(r); got != "203.0.113.5" {
+		t.Fatalf("single: got %q, want 203.0.113.5", got)
+	}
+
+	r = httptest.NewRequest(http.MethodPost, "/x", nil)
+	if got := RemoteAddrFromXFF(r); got != "" {
+		t.Fatalf("missing: got %q, want empty", got)
 	}
 }
 
@@ -202,7 +227,7 @@ func TestBouncerOptions(t *testing.T) {
 	}
 	t.Cleanup(func() { author.Close() })
 
-	sb, err := NewSessionBouncer(author, LoginPath("/signin"), InsecureCookies(true), FwdRemoteAddr(false))
+	sb, err := NewSessionBouncer(author, LoginPath("/signin"), InsecureCookies(true), RemoteAddrFunc(RemoteAddrFromXFF))
 	if err != nil {
 		t.Fatalf("NewSessionBouncer: %v", err)
 	}
@@ -212,8 +237,8 @@ func TestBouncerOptions(t *testing.T) {
 	if !sb.insecureCookies {
 		t.Error("insecureCookies should be set")
 	}
-	if sb.useFwdRemoteAddr {
-		t.Error("useFwdRemoteAddr should be off")
+	if sb.remoteAddrFunc == nil {
+		t.Error("remoteAddrFunc should be set")
 	}
 
 	def, err := NewSessionBouncer(author)
@@ -223,8 +248,8 @@ func TestBouncerOptions(t *testing.T) {
 	if def.loginPath != defaultLoginPath {
 		t.Errorf("default loginPath = %q, want %q", def.loginPath, defaultLoginPath)
 	}
-	if !def.useFwdRemoteAddr {
-		t.Error("default useFwdRemoteAddr should be on")
+	if def.remoteAddrFunc != nil {
+		t.Error("default remoteAddrFunc should be nil")
 	}
 	if def.insecureCookies {
 		t.Error("default insecureCookies should be off")
@@ -268,21 +293,12 @@ func TestLoginLimiterEvictionKeepsLocked(t *testing.T) {
 	}
 }
 
-func TestLoginXFFSpoofIgnoredWhenFwdOff(t *testing.T) {
-	author, err := New(t.TempDir(), BcryptCost(4))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { author.Close() })
-	makeUser(t, author, "alice", "pw-alice", RoleStandard)
-
-	sb, err := NewSessionBouncer(author, FwdRemoteAddr(false))
-	if err != nil {
-		t.Fatalf("NewSessionBouncer: %v", err)
-	}
+func TestLoginXFFSpoofIgnoredByDefault(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
 
 	// one connection address with a different spoofed XFF per request: the
-	// limiter keys on the connection address, so failures still accumulate
+	// default keys on the connection address, so failures still accumulate
 	post := func(xff string) *httptest.ResponseRecorder {
 		form := url.Values{UsernameParam: {"alice"}, PasswordParam: {"wrong"}}
 		r := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(form.Encode()))
