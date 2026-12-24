@@ -349,9 +349,14 @@ func TestNormalizeClientAddr(t *testing.T) {
 	if got := normalizeClientAddr("192.0.2.1"); got != "192.0.2.1" {
 		t.Fatalf("IPv4: got %q, want 192.0.2.1", got)
 	}
-	// IPv4-mapped is not collapsed into the IPv6 ::/64
-	if got, v6 := normalizeClientAddr("::ffff:192.0.2.1"), normalizeClientAddr("::2"); got == v6 {
-		t.Fatal("IPv4-mapped collapsed with IPv6")
+	// IPv4-mapped unmaps to the plain form, sharing one key
+	if got, plain := normalizeClientAddr("::ffff:192.0.2.1"), normalizeClientAddr("192.0.2.1"); got != plain {
+		t.Fatalf("IPv4-mapped diverges from plain: %q vs %q", got, plain)
+	}
+	// zones are dropped by PrefixFrom, so zoned forms share the bare /64 key
+	z1, z2, bare := normalizeClientAddr("fe80::1%eth0"), normalizeClientAddr("fe80::1%eth1"), normalizeClientAddr("fe80::1")
+	if z1 != z2 || z2 != bare {
+		t.Fatalf("zoned forms diverge: %q %q %q", z1, z2, bare)
 	}
 	// unparseable input is returned unchanged
 	if got := normalizeClientAddr("not an address"); got != "not an address" {
@@ -414,8 +419,8 @@ func TestLoginRateLimitIPv6Slash64(t *testing.T) {
 func TestLoginLimiterEvictionAllLocked(t *testing.T) {
 	l := newLoginLimiter()
 
-	// fill past the cap with entries that are every one locked, so the
-	// unlocked-first pass finds nothing and the fallback must evict
+	// fill past the cap with all-locked entries: eviction must keep the map
+	// bounded, never hang, and never shed the whole map
 	for i := range loginMaxTrackedIPs + 1 {
 		ip := fmt.Sprintf("10.%d.%d.1", i/256, i%256)
 		for range loginMaxIpFailures {

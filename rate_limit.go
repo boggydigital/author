@@ -65,15 +65,16 @@ func (sb *SessionBouncer) clientRemoteAddr(r *http.Request) string {
 	return normalizeClientAddr(addr)
 }
 
-// normalizeClientAddr canonicalizes addr and keys IPv6 on its /64 prefix, so
-// a client rotating within its home /64 allocation cannot evade the per-IP
-// lockout by cycling addresses. Unparseable input is returned unchanged.
+// normalizeClientAddr canonicalizes addr — unmapping IPv4-mapped forms — and
+// keys IPv6 on its /64 prefix (dropping any zone), so rotating or re-formatted
+// addresses of one client share one counter. Unparseable input is unchanged.
 func normalizeClientAddr(addr string) string {
 	parsed, err := netip.ParseAddr(addr)
 	if err != nil {
 		return addr
 	}
-	if parsed.Is4() || parsed.Is4In6() {
+	parsed = parsed.Unmap()
+	if parsed.Is4() {
 		return parsed.String()
 	}
 	return netip.PrefixFrom(parsed, 64).Masked().String()
@@ -151,9 +152,10 @@ func (l *loginLimiter) sweepExpired(now time.Time) {
 	}
 }
 
-// evictOverCap bounds the map, dropping the least recently seen entry.
-// Unlocked entries go first: a locked entry is exactly what an attacker
-// wants shed, so it is evicted only when every entry is locked.
+// evictOverCap bounds the map, dropping the least recently seen unlocked
+// entry — a locked entry is exactly what an attacker wants shed. The
+// overflowing entry is itself unlocked, so the all-locked fallback is
+// unreachable today; it only guards the loop against a future hang.
 func (l *loginLimiter) evictOverCap(now time.Time) {
 	for len(l.remoteAddrs) > loginMaxTrackedIPs {
 		oldestIP, oldest, found := "", time.Time{}, false

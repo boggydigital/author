@@ -69,8 +69,9 @@ func InsecureCookies(insecure bool) BouncerOption {
 }
 
 // RemoteAddrFunc supplies the rate-limit client address; the returned string
-// keys the login limiter, so behind a proxy it must come from a header the
-// proxy controls (RemoteAddrFromXFF). Default: the connection address.
+// must be a parseable IP — unparseable values key the limiter as-is. Behind a
+// proxy it must come from a header the proxy controls (RemoteAddrFromXFF).
+// Default: the connection address.
 func RemoteAddrFunc(f func(*http.Request) string) BouncerOption {
 	return func(sb *SessionBouncer) { sb.remoteAddrFunc = f }
 }
