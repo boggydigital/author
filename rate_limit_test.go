@@ -331,3 +331,102 @@ func TestLoginPathEmptyRejected(t *testing.T) {
 		t.Fatal("expected error for empty login path")
 	}
 }
+
+func TestNormalizeClientAddr(t *testing.T) {
+	// textual forms of the same address share one key
+	if a, b := normalizeClientAddr("::1"), normalizeClientAddr("0:0:0:0:0:0:0:1"); a != b {
+		t.Fatalf("::1 forms diverge: %q vs %q", a, b)
+	}
+	// addresses in the same /64 share one key; a different /64 does not
+	same := normalizeClientAddr("2001:db8::1")
+	if b := normalizeClientAddr("2001:db8::ffff"); same != b {
+		t.Fatalf("same /64 diverges: %q vs %q", same, b)
+	}
+	if b := normalizeClientAddr("2001:db8:1::1"); same == b {
+		t.Fatalf("different /64 unexpectedly equal: %q", same)
+	}
+	// IPv4 keys on the full address, unchanged
+	if got := normalizeClientAddr("192.0.2.1"); got != "192.0.2.1" {
+		t.Fatalf("IPv4: got %q, want 192.0.2.1", got)
+	}
+	// IPv4-mapped is not collapsed into the IPv6 ::/64
+	if got, v6 := normalizeClientAddr("::ffff:192.0.2.1"), normalizeClientAddr("::2"); got == v6 {
+		t.Fatal("IPv4-mapped collapsed with IPv6")
+	}
+	// unparseable input is returned unchanged
+	if got := normalizeClientAddr("not an address"); got != "not an address" {
+		t.Fatalf("unparseable: got %q, want unchanged", got)
+	}
+}
+
+func TestClientRemoteAddrXFFInvalidFallsBack(t *testing.T) {
+	author, err := New(t.TempDir(), BcryptCost(4))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { author.Close() })
+	sb, err := NewSessionBouncer(author, RemoteAddrFunc(RemoteAddrFromXFF))
+	if err != nil {
+		t.Fatalf("NewSessionBouncer: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/auth/login", nil)
+	r.RemoteAddr = "192.0.2.9:1234"
+	r.Header.Set("X-Forwarded-For", "not-an-address")
+
+	// the malformed XFF value is rejected and the connection address used
+	if got := sb.clientRemoteAddr(r); got != "192.0.2.9" {
+		t.Fatalf("invalid XFF: got %q, want connection address 192.0.2.9", got)
+	}
+}
+
+func TestLoginRateLimitIPv6Slash64(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	post := func(remoteAddr, password string) int {
+		form := url.Values{UsernameParam: {"alice"}, PasswordParam: {password}}
+		r := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.RemoteAddr = remoteAddr
+		w := httptest.NewRecorder()
+		sb.PostApiUsernamePassword(w, r)
+		return w.Code
+	}
+
+	// two addresses in the same /64 feed one counter: 3 + 2 reaches the
+	// threshold, so a third address in that /64 is already locked out
+	for range 3 {
+		post("[2001:db8::1]:1234", "wrong")
+	}
+	for range 2 {
+		post("[2001:db8::2]:1234", "wrong")
+	}
+	if code := post("[2001:db8::3]:1234", "wrong"); code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 (same /64 shares the counter)", code)
+	}
+	// a different /64 has its own counter and is not locked
+	if code := post("[2001:db8:1::1]:1234", "wrong"); code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 (different /64)", code)
+	}
+}
+
+func TestLoginLimiterEvictionAllLocked(t *testing.T) {
+	l := newLoginLimiter()
+
+	// fill past the cap with entries that are every one locked, so the
+	// unlocked-first pass finds nothing and the fallback must evict
+	for i := range loginMaxTrackedIPs + 1 {
+		ip := fmt.Sprintf("10.%d.%d.1", i/256, i%256)
+		for range loginMaxIpFailures {
+			l.recordFailure(ip)
+		}
+	}
+
+	l.mtx.Lock()
+	size := len(l.remoteAddrs)
+	l.mtx.Unlock()
+	if size == 0 || size > loginMaxTrackedIPs {
+		t.Fatalf("map size = %d with all entries locked, want 1..%d", size, loginMaxTrackedIPs)
+	}
+}

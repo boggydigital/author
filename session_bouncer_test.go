@@ -504,3 +504,102 @@ func TestDeauthSessionBearerCutFailure500(t *testing.T) {
 		t.Fatalf("status = %d, want 500", w.Code)
 	}
 }
+
+func TestAuthApiSessionNoBearerHeader(t *testing.T) {
+	sb, _ := newTestBouncer(t)
+	r := httptest.NewRequest(http.MethodGet, "/auth/session", nil)
+	w := httptest.NewRecorder()
+	sb.AuthApiSession(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+}
+
+func TestGetCookieRoleNoCookie(t *testing.T) {
+	sb, _ := newTestBouncer(t)
+	r := httptest.NewRequest(http.MethodGet, "/x", nil)
+	role, err := sb.GetCookieRole(r)
+	if !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("GetCookieRole(no cookie) = %v, want ErrSessionNotValid", err)
+	}
+	if role != "" {
+		t.Errorf("role = %q, want empty", role)
+	}
+}
+
+func TestGetBearerRoleNoBearer(t *testing.T) {
+	sb, _ := newTestBouncer(t)
+	r := httptest.NewRequest(http.MethodGet, "/x", nil)
+	role, err := sb.GetBearerRole(r)
+	if !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("GetBearerRole(no bearer) = %v, want ErrSessionNotValid", err)
+	}
+	if role != "" {
+		t.Errorf("role = %q, want empty", role)
+	}
+}
+
+func TestBrowserLoginRateLimited(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	post := func(password string) *httptest.ResponseRecorder {
+		form := url.Values{UsernameParam: {"alice"}, PasswordParam: {password}}
+		r := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.RemoteAddr = "192.0.2.5:1234"
+		w := httptest.NewRecorder()
+		sb.PostUaUsernamePassword(w, r)
+		return w
+	}
+
+	for range loginMaxIpFailures {
+		post("wrong")
+	}
+	w := post("wrong")
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", w.Code)
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Error("missing Retry-After on 429")
+	}
+}
+
+func TestBrowserLoginStoreError500(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	// a closed user store makes session creation fail with a store error,
+	// which is unclassified and must surface as 500, not as 401
+	if err := a.userStore.Close(); err != nil {
+		t.Fatalf("close user store: %v", err)
+	}
+
+	form := url.Values{UsernameParam: {"alice"}, PasswordParam: {"pw-alice"}}
+	r := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	sb.PostUaUsernamePassword(w, r)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+}
+
+func TestApiLoginStoreError500(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+	if err := a.userStore.Close(); err != nil {
+		t.Fatalf("close user store: %v", err)
+	}
+
+	form := url.Values{UsernameParam: {"alice"}, PasswordParam: {"pw-alice"}}
+	r := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	sb.PostApiUsernamePassword(w, r)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+}

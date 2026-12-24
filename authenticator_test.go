@@ -1026,3 +1026,39 @@ func TestLastUsedRefreshFailureReturnsError(t *testing.T) {
 		t.Errorf("session broken after write failure recovered: %v", err)
 	}
 }
+
+func TestIsNotAuthenticated(t *testing.T) {
+	for _, err := range []error{ErrUsernamePasswordMismatch, ErrUsernamePasswordMissing, ErrSessionNotValid, ErrSessionExpired} {
+		if !IsNotAuthenticated(err) {
+			t.Errorf("IsNotAuthenticated(%v) = false, want true", err)
+		}
+	}
+	if IsNotAuthenticated(ErrInvalidRole) {
+		t.Error("IsNotAuthenticated(ErrInvalidRole) = true, want false")
+	}
+}
+
+func TestSessionExpiresUtcUnknownSession(t *testing.T) {
+	a := newTestAuthor(t)
+	if _, err := a.SessionExpiresUtc("nonexistent-token"); !errors.Is(err, ErrSessionNotValid) {
+		t.Fatalf("SessionExpiresUtc(unknown) = %v, want ErrSessionNotValid", err)
+	}
+}
+
+func TestGetUserRoleNotFound(t *testing.T) {
+	a := newTestAuthor(t)
+	if _, err := a.GetUserRole("nobody"); !errors.Is(err, ErrUsernameNotFound) {
+		t.Fatalf("GetUserRole(nobody) = %v, want ErrUsernameNotFound", err)
+	}
+}
+
+func TestCutUserStoreError(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := a.CutUser("alice"); err == nil {
+		t.Fatal("CutUser on a closed store must return an error")
+	}
+}

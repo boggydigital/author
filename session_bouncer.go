@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -74,16 +75,21 @@ func RemoteAddrFunc(f func(*http.Request) string) BouncerOption {
 	return func(sb *SessionBouncer) { sb.remoteAddrFunc = f }
 }
 
-// RemoteAddrFromXFF returns the last X-Forwarded-For value: the entry the
-// edge proxy appended. Earlier entries and the raw chain are client-controlled
-// when the proxy appends, so only the last is trustworthy.
+// RemoteAddrFromXFF returns the canonicalized last X-Forwarded-For value (the
+// entry the edge proxy appended), or "" if missing or invalid — the caller
+// falls back to the connection address. Assumes one appending proxy: behind two
+// (CDN then Caddy) the last entry is the CDN's, shared by every client.
 func RemoteAddrFromXFF(r *http.Request) string {
 	xff := r.Header.Get("X-Forwarded-For")
 	if xff == "" {
 		return ""
 	}
 	addrs := strings.Split(xff, ",")
-	return strings.TrimSpace(addrs[len(addrs)-1])
+	addr, err := netip.ParseAddr(strings.TrimSpace(addrs[len(addrs)-1]))
+	if err != nil {
+		return ""
+	}
+	return addr.String()
 }
 
 // Logger routes the bouncer's logs to l (default slog.Default); a nil l

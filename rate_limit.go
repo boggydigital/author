@@ -4,13 +4,16 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 )
 
 const (
 	// loginMaxIpFailures consecutive failures from one IP within the window
-	// lock that IP out.
+	// lock that IP out. Successes do not reset the count, so five typos in
+	// the window lock the IP even if a login succeeded in between — an
+	// acceptable trade for a personal service.
 	loginMaxIpFailures = 5
 	// loginFailureWindow is how far back failures are counted.
 	loginFailureWindow = 15 * time.Minute
@@ -45,17 +48,35 @@ func newLoginLimiter() *loginLimiter {
 }
 
 // clientRemoteAddr returns the client IP for rate limiting: the caller's
-// remoteAddrFunc result when set (and non-empty), else the connection address.
+// remoteAddrFunc result when set (and non-empty), else the connection address,
+// normalized so IPv6 clients key on their /64 prefix.
 func (sb *SessionBouncer) clientRemoteAddr(r *http.Request) string {
+	addr := ""
 	if sb.remoteAddrFunc != nil {
-		if addr := sb.remoteAddrFunc(r); addr != "" {
-			return addr
+		addr = sb.remoteAddrFunc(r)
+	}
+	if addr == "" {
+		if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			addr = ip
+		} else {
+			addr = r.RemoteAddr
 		}
 	}
-	if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return ip
+	return normalizeClientAddr(addr)
+}
+
+// normalizeClientAddr canonicalizes addr and keys IPv6 on its /64 prefix, so
+// a client rotating within its home /64 allocation cannot evade the per-IP
+// lockout by cycling addresses. Unparseable input is returned unchanged.
+func normalizeClientAddr(addr string) string {
+	parsed, err := netip.ParseAddr(addr)
+	if err != nil {
+		return addr
 	}
-	return r.RemoteAddr
+	if parsed.Is4() || parsed.Is4In6() {
+		return parsed.String()
+	}
+	return netip.PrefixFrom(parsed, 64).Masked().String()
 }
 
 // prune drops failures older than the window. Caller holds mtx.
