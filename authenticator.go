@@ -126,7 +126,9 @@ func IdleTimeout(d time.Duration) Option {
 }
 
 // BcryptCost sets the bcrypt cost for password hashes and the unknown-user
-// dummy hash (default bcrypt.DefaultCost). Tests lower it to run faster.
+// dummy hash (default bcrypt.DefaultCost). With no per-account attempt limit
+// (a username lockout would enable DoS), the cost is the brake on distributed
+// guessing. Tests lower it to run faster.
 func BcryptCost(cost int) Option {
 	return func(a *Authenticator) { a.bcryptCost = cost }
 }
@@ -550,11 +552,11 @@ func (a *Authenticator) authenticateSession(session string) (*sessionData, *user
 	// refresh interval, negligible against the default timeout.
 	if timeNowUtc.Unix()-sd.LastUsedUtc >= int64(lastUsedRefresh.Seconds()) {
 		sd.LastUsedUtc = timeNowUtc.Unix()
-		// best-effort by design: authorization already succeeded; a disk that
-		// cannot write here fails the next Set, which the server layer turns
-		// into a logged 500
+		// returned, not swallowed: hiding the write failure defers the error
+		// to the next Set, and a session that cannot record its use would
+		// silently expire mid-activity
 		if err = a.putSession(session, sd); err != nil {
-			slog.Debug("author: last-used refresh failed", "key", sessionKey(session), "err", err)
+			return nil, nil, fmt.Errorf("author: last-used refresh: %w", err)
 		}
 	}
 

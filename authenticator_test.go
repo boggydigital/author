@@ -926,3 +926,103 @@ func FuzzSessionKey(f *testing.F) {
 		}
 	})
 }
+
+func TestCutUserSessions(t *testing.T) {
+	a := newTestAuthor(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+	makeUser(t, a, "bob", "pw-bob", RoleStandard)
+
+	alice1, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession alice 1: %v", err)
+	}
+	alice2, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession alice 2: %v", err)
+	}
+	bob, err := a.CreateSession("bob", "pw-bob")
+	if err != nil {
+		t.Fatalf("CreateSession bob: %v", err)
+	}
+
+	if err := a.CutUserSessions("alice"); err != nil {
+		t.Fatalf("CutUserSessions: %v", err)
+	}
+
+	if err := a.AuthenticateSession(alice1); !errors.Is(err, ErrSessionNotValid) {
+		t.Errorf("alice session 1 after CutUserSessions = %v, want ErrSessionNotValid", err)
+	}
+	if err := a.AuthenticateSession(alice2); !errors.Is(err, ErrSessionNotValid) {
+		t.Errorf("alice session 2 after CutUserSessions = %v, want ErrSessionNotValid", err)
+	}
+	if err := a.AuthenticateSession(bob); err != nil {
+		t.Errorf("bob session cut by CutUserSessions(alice): %v", err)
+	}
+}
+
+func TestSessionDuration(t *testing.T) {
+	a, err := New(t.TempDir(), BcryptCost(4), SessionDuration(time.Hour))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { a.Close() })
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	session, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	expires, err := a.SessionExpiresUtc(session)
+	if err != nil {
+		t.Fatalf("SessionExpiresUtc: %v", err)
+	}
+	if d := time.Until(expires); d <= 0 || d > time.Hour+time.Minute {
+		t.Errorf("session expiry = %v from now, want ~1h (SessionDuration)", d)
+	}
+}
+
+func TestLastUsedRefreshFailureReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	a, err := New(dir, BcryptCost(4))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { a.Close() })
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	session, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// age last-used past the refresh window so the next auth slides it
+	sd, err := a.getSession(session)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+	sd.LastUsedUtc = time.Now().Add(-20 * time.Minute).Unix()
+	if err := a.putSession(session, sd); err != nil {
+		t.Fatalf("putSession: %v", err)
+	}
+
+	// read-only session store: reads work, the sliding write fails, and the
+	// failure must surface instead of being swallowed
+	sessionsDir := filepath.Join(dir, relSessionsDir)
+	if err := os.Chmod(sessionsDir, 0o555); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sessionsDir, 0o755) })
+
+	if err := a.AuthenticateSession(session); err == nil {
+		t.Fatal("last-used write failure must be returned")
+	}
+
+	// the session was never cut: once the store is writable again it slides
+	if err := os.Chmod(sessionsDir, 0o755); err != nil {
+		t.Fatalf("chmod restore: %v", err)
+	}
+	if err := a.AuthenticateSession(session); err != nil {
+		t.Errorf("session broken after write failure recovered: %v", err)
+	}
+}

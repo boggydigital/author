@@ -102,6 +102,11 @@ func NewSessionBouncer(author *Authenticator, opts ...BouncerOption) (*SessionBo
 	for _, opt := range opts {
 		opt(sb)
 	}
+
+	if sb.loginPath == "" {
+		return nil, errors.New("author: login path is required")
+	}
+
 	return sb, nil
 }
 
@@ -327,7 +332,6 @@ func (sb *SessionBouncer) authUsernamePassword(r *http.Request) (*SessionTokenEx
 		}
 		return nil, err
 	}
-	sb.loginLimiter.recordSuccess(ip)
 
 	sessionExpires, err := sb.author.SessionExpiresUtc(sessionToken)
 	if err != nil {

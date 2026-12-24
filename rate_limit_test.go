@@ -2,6 +2,8 @@ package author
 
 import (
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -42,22 +44,23 @@ func TestLoginRateLimitPerIP(t *testing.T) {
 	}
 }
 
-func TestLoginRateLimitSuccessResets(t *testing.T) {
+func TestLoginSuccessDoesNotResetFailures(t *testing.T) {
 	sb, a := newTestBouncer(t)
 	makeUser(t, a, "alice", "pw-alice", RoleStandard)
 
+	const ip = "192.0.2.2:1234"
+
+	// the alternate-failures-with-one-success attack: a success must not
+	// clear the history, or the threshold is never reached
 	for range loginMaxIpFailures - 1 {
-		postLogin(t, sb, "192.0.2.2:1234", "alice", "wrong")
+		postLogin(t, sb, ip, "alice", "wrong")
 	}
-	if w := postLogin(t, sb, "192.0.2.2:1234", "alice", "pw-alice"); w.Code != http.StatusOK {
-		t.Fatalf("success after %d failures: status = %d, want 200", loginMaxIpFailures-1, w.Code)
+	if w := postLogin(t, sb, ip, "alice", "pw-alice"); w.Code != http.StatusOK {
+		t.Fatalf("success: status = %d, want 200", w.Code)
 	}
-	// history reset: another full threshold still fits before lockout
-	for range loginMaxIpFailures - 1 {
-		w := postLogin(t, sb, "192.0.2.2:1234", "alice", "wrong")
-		if w.Code != http.StatusUnauthorized {
-			t.Fatalf("status = %d, want 401 (history should have been reset)", w.Code)
-		}
+	postLogin(t, sb, ip, "alice", "wrong") // threshold reached: locks
+	if w := postLogin(t, sb, ip, "alice", "wrong"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 (success must not reset failures)", w.Code)
 	}
 }
 
@@ -108,10 +111,6 @@ func TestLoginLimiterUnit(t *testing.T) {
 	}
 	if err := l.check("5.6.7.8"); err != nil {
 		t.Fatalf("other IP should be unaffected: %v", err)
-	}
-	l.recordSuccess("1.2.3.4")
-	if err := l.check("1.2.3.4"); err != nil {
-		t.Fatalf("success should clear lockout: %v", err)
 	}
 }
 
@@ -229,5 +228,90 @@ func TestBouncerOptions(t *testing.T) {
 	}
 	if def.insecureCookies {
 		t.Error("default insecureCookies should be off")
+	}
+
+	custom := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sbLog, err := NewSessionBouncer(author, Logger(custom))
+	if err != nil {
+		t.Fatalf("NewSessionBouncer with Logger: %v", err)
+	}
+	if sbLog.logger != custom {
+		t.Error("Logger should route to the supplied logger")
+	}
+
+	sbNil, err := NewSessionBouncer(author, Logger(nil))
+	if err != nil {
+		t.Fatalf("NewSessionBouncer with nil Logger: %v", err)
+	}
+	if sbNil.logger != slog.Default() {
+		t.Error("Logger(nil) should keep the default")
+	}
+}
+
+func TestLoginLimiterEvictionKeepsLocked(t *testing.T) {
+	l := newLoginLimiter()
+
+	for range loginMaxIpFailures {
+		l.recordFailure("1.2.3.4")
+	}
+	if err := l.check("1.2.3.4"); err == nil {
+		t.Fatal("expected lockout after threshold")
+	}
+
+	// flood newer distinct entries past the cap: the locked entry has the
+	// oldest lastSeen and must survive eviction
+	for i := range loginMaxTrackedIPs + 1 {
+		l.recordFailure(fmt.Sprintf("10.%d.%d.1", i/256, i%256))
+	}
+	if err := l.check("1.2.3.4"); err == nil {
+		t.Fatal("locked entry evicted by a newer flood: lock lost")
+	}
+}
+
+func TestLoginXFFSpoofIgnoredWhenFwdOff(t *testing.T) {
+	author, err := New(t.TempDir(), BcryptCost(4))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { author.Close() })
+	makeUser(t, author, "alice", "pw-alice", RoleStandard)
+
+	sb, err := NewSessionBouncer(author, FwdRemoteAddr(false))
+	if err != nil {
+		t.Fatalf("NewSessionBouncer: %v", err)
+	}
+
+	// one connection address with a different spoofed XFF per request: the
+	// limiter keys on the connection address, so failures still accumulate
+	post := func(xff string) *httptest.ResponseRecorder {
+		form := url.Values{UsernameParam: {"alice"}, PasswordParam: {"wrong"}}
+		r := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.RemoteAddr = "192.0.2.9:1234"
+		r.Header.Set("X-Forwarded-For", xff)
+		w := httptest.NewRecorder()
+		sb.PostApiUsernamePassword(w, r)
+		return w
+	}
+
+	for i := range loginMaxIpFailures {
+		if w := post(fmt.Sprintf("203.0.113.%d", i+1)); w.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d: status = %d, want 401", i, w.Code)
+		}
+	}
+	if w := post("203.0.113.99"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 (spoofed XFF must not escape the lockout)", w.Code)
+	}
+}
+
+func TestLoginPathEmptyRejected(t *testing.T) {
+	author, err := New(t.TempDir(), BcryptCost(4))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { author.Close() })
+
+	if _, err := NewSessionBouncer(author, LoginPath("")); err == nil {
+		t.Fatal("expected error for empty login path")
 	}
 }

@@ -107,15 +107,7 @@ func (l *loginLimiter) recordFailure(ip string) {
 	}
 
 	l.sweepExpired(now)
-	l.evictOverCap()
-}
-
-// recordSuccess clears the failure history for ip.
-func (l *loginLimiter) recordSuccess(ip string) {
-	l.mtx.Lock()
-	defer l.mtx.Unlock()
-
-	delete(l.remoteAddrs, ip)
+	l.evictOverCap(now)
 }
 
 // retryAfter reports how long ip stays locked out (0 when not locked).
@@ -139,15 +131,25 @@ func (l *loginLimiter) sweepExpired(now time.Time) {
 	}
 }
 
-// evictOverCap bounds the map, dropping the least recently seen entries.
-func (l *loginLimiter) evictOverCap() {
+// evictOverCap bounds the map, dropping the least recently seen entry.
+// Unlocked entries go first: a locked entry is exactly what an attacker
+// wants shed, so it is evicted only when every entry is locked.
+func (l *loginLimiter) evictOverCap(now time.Time) {
 	for len(l.remoteAddrs) > loginMaxTrackedIPs {
-		var oldestIP string
-		var oldest time.Time
-		first := true
+		oldestIP, oldest, found := "", time.Time{}, false
 		for ip, at := range l.remoteAddrs {
-			if first || at.lastSeen.Before(oldest) {
-				oldestIP, oldest, first = ip, at.lastSeen, false
+			if now.Before(at.lockedUntil) {
+				continue
+			}
+			if !found || at.lastSeen.Before(oldest) {
+				oldestIP, oldest, found = ip, at.lastSeen, true
+			}
+		}
+		if !found {
+			for ip, at := range l.remoteAddrs {
+				if !found || at.lastSeen.Before(oldest) {
+					oldestIP, oldest, found = ip, at.lastSeen, true
+				}
 			}
 		}
 		delete(l.remoteAddrs, oldestIP)

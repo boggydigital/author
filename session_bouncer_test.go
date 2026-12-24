@@ -1,6 +1,7 @@
 package author
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -409,5 +410,97 @@ func TestGetRole(t *testing.T) {
 	}
 	if role != RoleElevated {
 		t.Fatalf("bearer role = %v, want elevated", role)
+	}
+}
+
+func TestMustHaveUsers(t *testing.T) {
+	sb, a := newTestBouncer(t)
+
+	if err := sb.MustHaveUsers(); !errors.Is(err, ErrNoUsers) {
+		t.Fatalf("empty store: bouncer MustHaveUsers = %v, want ErrNoUsers", err)
+	}
+	if err := a.MustHaveUsers(); !errors.Is(err, ErrNoUsers) {
+		t.Fatalf("empty store: Authenticator.MustHaveUsers = %v, want ErrNoUsers", err)
+	}
+
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	if err := sb.MustHaveUsers(); err != nil {
+		t.Errorf("with user: bouncer MustHaveUsers = %v, want nil", err)
+	}
+	if err := a.MustHaveUsers(); err != nil {
+		t.Errorf("with user: Authenticator.MustHaveUsers = %v, want nil", err)
+	}
+}
+
+func TestAuthApiSessionStoreError500(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// a closed store makes session validation fail with a store error, which
+	// must surface as 500, not as unauthenticated
+	if err := a.sessionStore.Close(); err != nil {
+		t.Fatalf("close session store: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodGet, "/auth/session", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	sb.AuthApiSession(w, r)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+}
+
+func TestDeauthCookieSessionCutFailure500(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// a cut that fails must not report success: 500, not the 303 redirect
+	if err := a.sessionStore.Close(); err != nil {
+		t.Fatalf("close session store: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	r.AddCookie(&http.Cookie{Name: CookieKeySession, Value: token})
+	w := httptest.NewRecorder()
+	sb.DeauthCookieSession(w, r)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+}
+
+func TestDeauthSessionBearerCutFailure500(t *testing.T) {
+	sb, a := newTestBouncer(t)
+	makeUser(t, a, "alice", "pw-alice", RoleStandard)
+
+	token, err := a.CreateSession("alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	if err := a.sessionStore.Close(); err != nil {
+		t.Fatalf("close session store: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	sb.DeauthSessionBearer(w, r)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
 	}
 }
